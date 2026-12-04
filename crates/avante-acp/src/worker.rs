@@ -8,12 +8,14 @@ use agent_client_protocol::util::MatchDispatch;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, AuthMethod, AuthenticateRequest, CancelNotification, ClientCapabilities,
-    ClientSessionCapabilities, CloseSessionRequest, ContentBlock, FileSystemCapabilities,
-    Implementation, InitializeRequest, McpServer, NoticeCapabilities, PermissionOptionId,
-    PromptRequest, ReadTextFileRequest, ReadTextFileResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
-    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest,
-    WriteTextFileRequest, WriteTextFileResponse,
+    ClientSessionCapabilities, CloseSessionRequest, ContentBlock, CreateElicitationRequest,
+    CreateElicitationResponse, ElicitationAction, ElicitationCapabilities,
+    ElicitationFormCapabilities, ElicitationMode, FileSystemCapabilities, Implementation,
+    InitializeRequest, McpServer, NoticeCapabilities, PermissionOptionId, PromptRequest,
+    ReadTextFileRequest, ReadTextFileResponse, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, SelectedPermissionOutcome, SessionNotification, SessionUpdate,
+    SetSessionConfigOptionRequest, SetSessionModeRequest, WriteTextFileRequest,
+    WriteTextFileResponse,
 };
 use agent_client_protocol::{
     AcpAgent, AcpAgentConfig, Agent, Dispatch, JsonRpcRequest, RequestCancellationHandle, Responder,
@@ -82,6 +84,10 @@ enum PendingResponder {
         session_id: String,
         responder: Responder<WriteTextFileResponse>,
     },
+    Elicitation {
+        session_id: String,
+        responder: Responder<CreateElicitationResponse>,
+    },
 }
 
 impl PendingResponder {
@@ -89,7 +95,8 @@ impl PendingResponder {
         match self {
             Self::Permission { session_id, .. }
             | Self::Read { session_id, .. }
-            | Self::Write { session_id, .. } => session_id,
+            | Self::Write { session_id, .. }
+            | Self::Elicitation { session_id, .. } => session_id,
         }
     }
 
@@ -104,6 +111,9 @@ impl PendingResponder {
             Self::Write { responder, .. } => responder.respond_with_error(
                 agent_client_protocol::Error::invalid_request().data("session closed"),
             ),
+            Self::Elicitation { responder, .. } => {
+                responder.respond(CreateElicitationResponse::new(ElicitationAction::Cancel))
+            }
         }
     }
 }
@@ -162,7 +172,8 @@ async fn run(
             let client_capabilities = ClientCapabilities::new().fs(FileSystemCapabilities::new()
                 .read_text_file(config.read_text_file)
                 .write_text_file(config.write_text_file))
-                .session(ClientSessionCapabilities::new().notices(NoticeCapabilities::new()));
+                .session(ClientSessionCapabilities::new().notices(NoticeCapabilities::new()))
+                .elicitation(ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()));
             let initialize = InitializeRequest::new(ProtocolVersion::V1)
                 .client_capabilities(client_capabilities)
                 .client_info(client_implementation());
@@ -827,6 +838,9 @@ fn dispatch(
         Command::RespondWrite { request_id } => {
             let _ = respond_write(responders, request_id);
         }
+        Command::RespondElicitation { request_id, action } => {
+            let _ = respond_elicitation(responders, request_id, action);
+        }
         Command::RespondError { request_id, error } => {
             let _ = respond_error(responders, request_id, error);
         }
@@ -897,6 +911,10 @@ async fn route_dispatch(
     let permission_responders = Arc::clone(responders);
     let read_responders = Arc::clone(responders);
     let write_responders = Arc::clone(responders);
+    let elicitation_events = Arc::clone(events);
+    let elicitation_sessions = Arc::clone(sessions);
+    let elicitation_responders = Arc::clone(responders);
+    let elicitation_session_id = session_id.map(ToString::to_string);
     let read_roots = roots.clone();
     let write_roots = roots;
 
@@ -1017,6 +1035,44 @@ async fn route_dispatch(
                 },
             );
             write_events.push(Event::WriteTextFileRequest {
+                request_id,
+                request: to_json(request)?,
+            });
+            Ok(())
+        })
+        .await
+        .if_request(async move |request: CreateElicitationRequest, responder| {
+            if !matches!(&request.mode, ElicitationMode::Form(_)) {
+                responder.respond_with_error(
+                    agent_client_protocol::Error::invalid_params()
+                        .data("unsupported elicitation mode"),
+                )?;
+                return Ok(());
+            }
+
+            let request_id = next_request_id.fetch_add(1, Ordering::Relaxed);
+            {
+                // Serialize registration with cancellation, so a crossed request cannot survive it
+                let sessions = elicitation_sessions.lock().map_err(|_| state_error())?;
+                if sessions
+                    .get(elicitation_session_id.as_deref().unwrap_or_default())
+                    .is_none_or(|session| session.cancel_deadline.is_some())
+                {
+                    return responder
+                        .respond(CreateElicitationResponse::new(ElicitationAction::Cancel));
+                }
+                elicitation_responders
+                    .lock()
+                    .map_err(|_| state_error())?
+                    .insert(
+                        request_id,
+                        PendingResponder::Elicitation {
+                            session_id: elicitation_session_id.clone().unwrap_or_default(),
+                            responder,
+                        },
+                    );
+            }
+            elicitation_events.push(Event::ElicitationRequest {
                 request_id,
                 request: to_json(request)?,
             });
@@ -1334,6 +1390,19 @@ fn respond_write(responders: &Responders, request_id: u64) -> agent_client_proto
     responder.respond(WriteTextFileResponse::new())
 }
 
+fn respond_elicitation(
+    responders: &Responders,
+    request_id: u64,
+    action: ElicitationAction,
+) -> agent_client_protocol::Result<()> {
+    let responder = take_responder(responders, request_id)?;
+    let PendingResponder::Elicitation { responder, .. } = responder else {
+        return Err(agent_client_protocol::Error::invalid_request()
+            .data("response type does not match elicitation request"));
+    };
+    responder.respond(CreateElicitationResponse::new(action))
+}
+
 fn respond_error(
     responders: &Responders,
     request_id: u64,
@@ -1343,6 +1412,7 @@ fn respond_error(
         PendingResponder::Permission { responder, .. } => responder.respond_with_error(error),
         PendingResponder::Read { responder, .. } => responder.respond_with_error(error),
         PendingResponder::Write { responder, .. } => responder.respond_with_error(error),
+        PendingResponder::Elicitation { responder, .. } => responder.respond_with_error(error),
     }
 }
 
@@ -1392,6 +1462,9 @@ fn cancel_pending_permissions(
                 matches!(
                     responder,
                     PendingResponder::Permission {
+                        session_id: pending_session_id,
+                        ..
+                    } | PendingResponder::Elicitation {
                         session_id: pending_session_id,
                         ..
                     } if pending_session_id == session_id
