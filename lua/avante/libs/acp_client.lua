@@ -98,6 +98,53 @@
 ---@field on_replay? fun(update: table): boolean
 ---@field additional_directories? string[]
 
+---@class avante.acp.ElicitationEnumOption
+---@field const string
+---@field title string
+---@field description? string
+
+---@class avante.acp.ElicitationMultiSelectItems
+---@field type? string
+---@field enum? string[]
+---@field anyOf? avante.acp.ElicitationEnumOption[]
+
+---@class avante.acp.ElicitationPropertySchema
+---@field type string
+---@field title? string
+---@field description? string
+---@field enum? string[]
+---@field oneOf? avante.acp.ElicitationEnumOption[]
+---@field items? avante.acp.ElicitationMultiSelectItems
+---@field default? string|number|boolean|string[]
+---@field minLength? integer
+---@field maxLength? integer
+---@field pattern? string
+---@field format? "email"|"uri"|"date"|"date-time"|string
+---@field minimum? number
+---@field maximum? number
+---@field minItems? integer
+---@field maxItems? integer
+
+---@class avante.acp.ElicitationSchema
+---@field type string
+---@field title? string
+---@field description? string
+---@field properties table<string, avante.acp.ElicitationPropertySchema>
+---@field required? string[]
+
+---@class avante.acp.ElicitationAction
+---@field action "accept"|"decline"|"cancel"
+---@field content? table<string, string|number|boolean|string[]>
+
+---@class avante.acp.ElicitationRequest
+---@field sessionId? avante.acp.SessionId
+---@field toolCallId? string
+---@field mode string
+---@field message string
+---@field requestedSchema avante.acp.ElicitationSchema
+---@field elicitationId? string
+---@field url? string
+
 ---@class avante.acp.PromptUsage
 ---@field inputTokens? number
 ---@field outputTokens? number
@@ -121,6 +168,7 @@
 ---@field on_session_update? fun(update: table)
 ---@field on_config_change? fun()
 ---@field on_request_permission? fun(tool_call: avante.acp.ToolCall, options: avante.acp.PermissionOption[], callback: fun(option_id: string|nil))
+---@field on_elicitation? fun(request: avante.acp.ElicitationRequest, callback: fun(action: avante.acp.ElicitationAction))
 ---@field on_read_file? fun(path: string, line: integer|nil, limit: integer|nil, callback: fun(content: string), error_callback: fun(message: string, kind?: string))
 ---@field on_write_file? fun(path: string, content: string, callback: fun(error_message?: string))
 ---@field on_error? fun(error: avante.acp.ACPError)
@@ -541,6 +589,24 @@ local function handle_permission(self, event)
 end
 
 ---@param self avante.acp.ACPClient
+---@param event {requestId: integer, request: avante.acp.ElicitationRequest}
+local function handle_elicitation(self, event)
+  local session_id = event.request.sessionId
+  if self.active_session_id and session_id ~= self.active_session_id and not self.loading_sessions[session_id] then
+    send_native(self, "respond_elicitation", event.requestId, { action = "cancel" })
+    return
+  end
+  local handler = self.config.handlers and self.config.handlers.on_elicitation
+  if not handler then
+    send_native(self, "respond_error", event.requestId, "unsupported", "Elicitation handler not configured")
+    return
+  end
+  local respond = responder(self, event)
+  local ok, err = pcall(handler, event.request, function(action) respond("respond_elicitation", action) end)
+  if not ok then respond("respond_error", "internal", operation_error(err).message) end
+end
+
+---@param self avante.acp.ACPClient
 ---@param event {requestId: integer, request: {path: string, line?: integer, limit?: integer}}
 local function handle_read(self, event)
   local handler = self.config.handlers and self.config.handlers.on_read_file
@@ -584,6 +650,7 @@ function ACPClient:_handle_event(event)
     and (
       event.type == "session_update"
       or event.type == "permission_request"
+      or event.type == "elicitation_request"
       or event.type == "read_text_file_request"
       or event.type == "write_text_file_request"
     )
@@ -636,6 +703,8 @@ function ACPClient:_handle_event(event)
     handle_session_update(self, event)
   elseif event.type == "permission_request" then
     handle_permission(self, event)
+  elseif event.type == "elicitation_request" then
+    handle_elicitation(self, event)
   elseif event.type == "read_text_file_request" then
     handle_read(self, event)
   elseif event.type == "write_text_file_request" then
