@@ -1,10 +1,11 @@
 mod worker;
 
 use agent_client_protocol::v1::schema::{
-    CloseSessionRequest, ContentBlock, DeleteSessionRequest, ListSessionsRequest,
-    LoadSessionRequest, McpServer, NewSessionRequest, PromptRequest, ResumeSessionRequest,
-    SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
-    SessionConfigSelectOption, SessionConfigSelectOptions, SessionModeState,
+    CloseSessionRequest, ContentBlock, DeleteSessionRequest, ElicitationAction,
+    ListSessionsRequest, LoadSessionRequest, McpServer, NewSessionRequest, PromptRequest,
+    ResumeSessionRequest, SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigOptionValue, SessionConfigSelectOption, SessionConfigSelectOptions,
+    SessionModeState,
 };
 use mlua::prelude::*;
 use mlua::{LuaSerdeExt, UserData, UserDataMethods};
@@ -148,6 +149,10 @@ enum Command {
     Prompt {
         operation_id: u64,
         request: PromptRequest,
+    },
+    RespondElicitation {
+        request_id: u64,
+        action: ElicitationAction,
     },
     RespondPermission {
         request_id: u64,
@@ -450,6 +455,11 @@ enum Event {
         supports_load_session: bool,
         #[serde(rename = "supportsListSessions")]
         supports_list_sessions: bool,
+    },
+    ElicitationRequest {
+        #[serde(rename = "requestId")]
+        request_id: u64,
+        request: serde_json::Value,
     },
     OperationCompleted {
         #[serde(rename = "operationId")]
@@ -845,6 +855,13 @@ impl UserData for NativeClient {
                     .serialize_unit_to_null(false),
             )
         });
+        methods.add_method(
+            "respond_elicitation",
+            |lua, this, (request_id, action): (u64, LuaValue)| {
+                let action: ElicitationAction = lua.from_value(action)?;
+                this.send(Command::RespondElicitation { request_id, action })
+            },
+        );
     }
 }
 
@@ -1024,6 +1041,30 @@ mod tests {
         .unwrap();
         assert_eq!(event["type"], "operation_completed");
         assert_eq!(event["operationId"], 7);
+        assert!(event.get("jsonrpc").is_none());
+    }
+
+    #[test]
+    fn elicitation_requests_are_application_messages() {
+        let event = serde_json::to_value(Event::ElicitationRequest {
+            request_id: 8,
+            request: serde_json::json!({
+              "sessionId": "ses1",
+              "mode": "form",
+              "message": "Which path to take?",
+              "requestedSchema": {
+                "type": "object",
+                "properties": {}
+              }
+            }),
+        })
+        .unwrap();
+
+        assert_eq!(event["type"], "elicitation_request");
+        assert_eq!(event["requestId"], 8);
+        assert_eq!(event["request"]["sessionId"], "ses1");
+        assert_eq!(event["request"]["mode"], "form");
+        assert_eq!(event["request"]["requestedSchema"]["type"], "object");
         assert!(event.get("jsonrpc").is_none());
     }
 
