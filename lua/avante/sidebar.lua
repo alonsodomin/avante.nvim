@@ -2704,6 +2704,8 @@ function Sidebar:stop_acp_client()
   self.acp_client = nil
   local popup = require("avante.llm_tools.helpers").confirm_popups[self]
   if popup then popup:cancel() end
+  local ok, ElicitationForm = pcall(require, "avante.ui.elicitation_form")
+  if ok then ElicitationForm.cancel(self) end
   self.permission_handler, self.permission_cancel_handler, self.permission_button_options = nil, nil, nil
   if client then pcall(client.stop, client) end
 end

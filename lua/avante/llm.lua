@@ -609,6 +609,10 @@ local function close_acp_request(opts)
   local request = opts.acp_request
   if not request then return end
   request.finished = true
+
+  local ok, ElicitationForm = pcall(require, "avante.ui.elicitation_form")
+  if ok then ElicitationForm.cancel(opts.acp_sidebar) end
+
   if request.cancel_autocmd then
     pcall(api.nvim_del_autocmd, request.cancel_autocmd)
     request.cancel_autocmd = nil
@@ -958,6 +962,22 @@ function M._stream_acp(opts)
             permission_options = options,
             sidebar = sidebar,
           }, opts.session_ctx, tool_call.kind)
+        end,
+        on_elicitation = function(request, callback)
+          local acp_request = opts.acp_request
+          local sidebar = opts.acp_sidebar
+          if not acp_request or acp_request.cancelled or acp_request.finished or not sidebar then
+            callback({ action = "cancel" })
+            return
+          end
+
+          local ElicitationForm = require("avante.ui.elicitation_form")
+          ElicitationForm:open(request, sidebar, function(action)
+            callback(action)
+            sidebar.scroll = true
+            sidebar._history_cache_invalidated = true
+            sidebar:update_content("")
+          end)
         end,
         on_read_file = function(path, line, limit, callback, error_callback)
           local abs_path = vim.fs.abspath(path)
@@ -1809,6 +1829,8 @@ function M.cancel_inflight_request()
   for _, popup in pairs(popups) do
     popup:cancel()
   end
+  local ElicitationForm = require("avante.ui.elicitation_form")
+  ElicitationForm.cancel_all()
   for request_state in pairs(active_request_states) do
     local on_cancel = request_state.on_cancel
     request_state.cancelled = true
