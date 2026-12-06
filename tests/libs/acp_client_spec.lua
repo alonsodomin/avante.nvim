@@ -372,7 +372,7 @@ describe("ACPClient native adapter", function()
   it("answers permission and file requests through typed native responder methods", function()
     local client, native = ready_client({
       on_request_permission = function(_, _, done) done("allow") end,
-      on_elicitation = function(_, _, done) done({ action = "accept", content = { strategy = "balanced" } }) end,
+      on_elicitation = function(_, done) done({ action = "accept", content = { strategy = "balanced" } }) end,
       on_read_file = function(_, _, _, done) done("contents") end,
       on_write_file = function(_, _, done) done(nil) end,
     })
