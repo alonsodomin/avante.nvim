@@ -598,7 +598,7 @@ local function handle_elicitation(self, event)
   end
   local handler = self.config.handlers and self.config.handlers.on_elicitation
   if not handler then
-    send_native(self, "respond_error", event.requestId, "unsupported", "Elicitation handler not configured")
+    send_native(self, "respond_error", event.requestId, "invalid_input", "Elicitation handler not configured")
     return
   end
   local respond = responder(self, event)
