@@ -336,7 +336,7 @@ describe("ACP stream handlers", function()
     client.update_request_context({ acp_sidebar = owner })
 
     assert.equals(1, #cancel_stub.calls)
-    assert.equals(owner, cancel_stub.calls[1].args[1])
+    assert.equals(owner, cancel_stub.calls[1].vals[1])
   end)
 
   it("keeps simultaneous permission popups in different tabs available for independent answers", function()
