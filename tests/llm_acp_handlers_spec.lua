@@ -3,6 +3,7 @@ local Llm = require("avante.llm")
 local Avante = require("avante")
 local stub = require("luassert.stub")
 local Confirm = require("avante.ui.confirm")
+local ElicitationForm = require("avante.ui.elicitation_form")
 local Helpers = require("avante.llm_tools.helpers")
 local Utils = require("avante.utils")
 
@@ -234,6 +235,109 @@ describe("ACP stream handlers", function()
       assert.same({ "Before.", "After.", " More." }, chunks)
     end)
   end
+
+  local elicitation_request = {
+    sessionId = "s1",
+    mode = "form",
+    message = "Which path?",
+    requestedSchema = {
+      type = "object",
+      properties = {
+        strategy = {
+          type = "string",
+          title = "Strategy",
+          oneOf = {
+            { const = "conservative", title = "Conservative" },
+            { const = "balanced", title = "Balanced" },
+          },
+          default = "balanced",
+        },
+      },
+      required = { "strategy" },
+    },
+  }
+
+  it("answers an elicitation request with the accepted form action", function()
+    local owner = sidebar()
+    local client = start_request(owner)
+    local responses = {}
+    client.native.respond_elicitation = function(_, request_id, action)
+      table.insert(responses, { request_id = request_id, action = action })
+    end
+    local opened = {}
+    table.insert(
+      render_stubs,
+      stub(ElicitationForm, "open").invokes(function(_, request, target, callback)
+        table.insert(opened, { request = request, sidebar = target })
+        callback({ action = "accept", content = { strategy = "balanced" } })
+      end)
+    )
+
+    client:_handle_event({ type = "elicitation_request", requestId = 42, request = elicitation_request })
+
+    assert.equals(1, #opened)
+    assert.equals("s1", opened[1].request.sessionId)
+    assert.equals("Which path?", opened[1].request.message)
+    assert.equals(owner, opened[1].sidebar)
+    assert.same({
+      request_id = 42,
+      action = { action = "accept", content = { strategy = "balanced" } },
+    }, responses[1])
+  end)
+
+  for _, action in ipairs({ "decline", "cancel" }) do
+    it("answers elicitation request with " .. action, function()
+      local owner = sidebar()
+      local client = start_request(owner)
+      local responses = {}
+      client.native.respond_elicitation = function(_, request_id, answer)
+        table.insert(responses, { request_id = request_id, action = answer })
+      end
+      table.insert(
+        render_stubs,
+        stub(ElicitationForm, "open").invokes(function(_, _, _, callback) callback({ action = action }) end)
+      )
+
+      client:_handle_event({ type = "elicitation_request", requestId = 43, request = elicitation_request })
+
+      assert.same({ request_id = 43, action = { action = action } }, responses[1])
+    end)
+  end
+
+  it("does not open a form when the request is already cancelled", function()
+    local owner = sidebar()
+    local client = start_request(owner)
+    local open_stub = stub(ElicitationForm, "open")
+    table.insert(render_stubs, open_stub)
+
+    Llm.cancel_inflight_request()
+    client:_handle_event({ type = "elicitation_request", requestId = 44, request = elicitation_request })
+
+    assert.equals(0, #open_stub.calls)
+  end)
+
+  it("cancels open forms when the request is cancelled", function()
+    local owner = sidebar()
+    start_request(owner)
+    local cancel_all = stub(ElicitationForm, "cancel_all")
+    table.insert(render_stubs, cancel_all)
+
+    Llm.cancel_inflight_request()
+
+    assert.equals(1, #cancel_all.calls)
+  end)
+
+  it("cancels the form when the request context is replaced", function()
+    local owner = sidebar()
+    local client = start_request(owner)
+    local cancel_stub = stub(ElicitationForm, "cancel")
+    table.insert(render_stubs, cancel_stub)
+
+    client.update_request_context({ acp_sidebar = owner })
+
+    assert.equals(1, #cancel_stub.calls)
+    assert.equals(owner, cancel_stub.calls[1].args[1])
+  end)
 
   it("keeps simultaneous permission popups in different tabs available for independent answers", function()
     Config.behaviour.confirmation_ui_style = "popup"

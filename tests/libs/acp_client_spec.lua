@@ -34,6 +34,7 @@ describe("ACPClient native adapter", function()
     end
     for _, name in ipairs({
       "respond_permission",
+      "respond_elicitation",
       "respond_read_text_file",
       "respond_write_text_file",
       "respond_error",
@@ -371,6 +372,7 @@ describe("ACPClient native adapter", function()
   it("answers permission and file requests through typed native responder methods", function()
     local client, native = ready_client({
       on_request_permission = function(_, _, done) done("allow") end,
+      on_elicitation = function(_, _, done) done({ action = "accept", content = { strategy = "balanced" } }) end,
       on_read_file = function(_, _, _, done) done("contents") end,
       on_write_file = function(_, _, done) done(nil) end,
     })
@@ -390,10 +392,24 @@ describe("ACPClient native adapter", function()
       requestId = 12,
       request = { sessionId = "s1", path = "/tmp/a", content = "new" },
     })
+    client:_handle_event({
+      type = "elicitation_request",
+      requestId = 13,
+      request = {
+        sessionId = "s1",
+        mode = "form",
+        message = "Which path?",
+        requestedSchema = { type = "object", properties = {} },
+      },
+    })
 
     assert.same({ method = "respond_permission", args = { 10, "allow" } }, native.calls[1])
     assert.same({ method = "respond_read_text_file", args = { 11, "contents" } }, native.calls[2])
     assert.same({ method = "respond_write_text_file", args = { 12 } }, native.calls[3])
+    assert.same(
+      { method = "respond_elicitation", args = { 13, { action = "accept", content = { strategy = "balanced" } } } },
+      native.calls[4]
+    )
   end)
 
   it("sends semantic responder errors for Rust to map to ACP errors", function()
@@ -460,6 +476,71 @@ describe("ACPClient native adapter", function()
 
     assert.equals("respond_error", native.calls[1].method)
     assert.same({ 12, "internal", "write failed" }, native.calls[1].args)
+  end)
+
+  it("sends invalid_input when no elicitation handler is configured", function()
+    local client, native = ready_client()
+
+    client:_handle_event({
+      type = "elicitation_request",
+      requestId = 14,
+      request = { sessionId = "s1" },
+    })
+
+    assert.same({
+      method = "respond_error",
+      args = { 14, "invalid_input", "Elicitation handler not configured" },
+    }, native.calls[1])
+  end)
+
+  it("turns an elicitation handler exception into a responder error", function()
+    local client, native = ready_client({
+      on_elicitation = function() error("elicitation failed") end,
+    })
+
+    assert.has_no_error(
+      function()
+        client:_handle_event({
+          type = "elicitation_request",
+          requestId = 15,
+          request = { sessionId = "s1" },
+        })
+      end
+    )
+
+    assert.equals("respond_error", native.calls[1].method)
+    assert.same({ 15, "internal", "elicitation failed" }, native.calls[1].args)
+  end)
+
+  it("cancels an elicitation for an inactive session without calling the handler", function()
+    local client, native = ready_client({
+      on_elicitation = function() error("should not be called") end,
+    })
+    client.active_session_id = "current-session"
+
+    client:_handle_event({
+      type = "elicitation_request",
+      requestId = 16,
+      request = { sessionId = "old-session" },
+    })
+
+    assert.same({ method = "respond_elicitation", args = { 16, { action = "cancel" } } }, native.calls[1])
+  end)
+
+  it("keeps an elicitation for a loading session reachable", function()
+    local client, native = ready_client({
+      on_elicitation = function(_, done) done({ action = "decline" }) end,
+    })
+    client.active_session_id = "current-session"
+    client.loading_sessions["loading-session"] = {}
+
+    client:_handle_event({
+      type = "elicitation_request",
+      requestId = 17,
+      request = { sessionId = "loading-session" },
+    })
+
+    assert.same({ method = "respond_elicitation", args = { 17, { action = "decline" } } }, native.calls[1])
   end)
 
   it("sends cancellation to Rust where pending permissions are owned", function()
