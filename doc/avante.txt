@@ -3524,6 +3524,66 @@ avante.acp.LoadSessionOpts                          *avante.acp.LoadSessionOpts*
         {additional_directories?}  (string[])
 
 
+avante.acp.ElicitationEnumOption              *avante.acp.ElicitationEnumOption*
+
+    Fields: ~
+        {const}         (string)
+        {title}         (string)
+        {description?}  (string)
+
+
+avante.acp.ElicitationMultiSelectItems  *avante.acp.ElicitationMultiSelectItems*
+
+    Fields: ~
+        {type?}   (string)
+        {enum?}   (string[])
+        {anyOf?}  (avante.acp.ElicitationEnumOption[])
+
+
+avante.acp.ElicitationPropertySchema      *avante.acp.ElicitationPropertySchema*
+
+    Fields: ~
+        {type}          (string)
+        {title?}        (string)
+        {description?}  (string)
+        {enum?}         (string[])
+        {oneOf?}        (avante.acp.ElicitationEnumOption[])
+        {items?}        (avante.acp.ElicitationMultiSelectItems)
+        {default?}      (string|number|boolean|string[])
+        {minLength?}    (integer)
+        {maxLength?}    (integer)
+        {pattern?}      (string)
+        {format?}       ()
+
+
+avante.acp.ElicitationSchema                      *avante.acp.ElicitationSchema*
+
+    Fields: ~
+        {type}          (string)
+        {title?}        (string)
+        {description?}  (string)
+        {properties}    (table<string,avante.acp.ElicitationPropertySchema>)
+        {required?}     (string[])
+
+
+avante.acp.ElicitationAction                      *avante.acp.ElicitationAction*
+
+    Fields: ~
+        {action}  ()
+
+
+avante.acp.ElicitationRequest                    *avante.acp.ElicitationRequest*
+
+    Fields: ~
+        {sessionId?}       (avante.acp.SessionId)
+        {toolCallId?}      (string)
+        {mode}             (string)
+        {message}          (string)
+        {requestedSchema}  (avante.acp.ElicitationSchema)
+        {elicitationId?}   (string)
+        {url?}             (string)
+
+
 avante.acp.PromptUsage                                  *avante.acp.PromptUsage*
 
     Fields: ~
@@ -3583,6 +3643,7 @@ ACPHandlers                                                        *ACPHandlers*
         {on_session_update?}      (fun(update:table))
         {on_config_change?}       (fun())
         {on_request_permission?}  (fun(tool_call:avante.acp.ToolCall,options:avante.acp.PermissionOption[],callback:fun(option_id:string|nil)))
+        {on_elicitation?}         (fun(request:avante.acp.ElicitationRequest,callback:fun(action:avante.acp.ElicitationAction)))
         {on_read_file?}           (fun(path:string,line:integer|nil,limit:integer|nil,callback:fun(content:string),error_callback:fun(message:string,kind?:string)))
         {on_write_file?}          (fun(path:string,content:string,callback:fun(error_message?:string)))
         {on_error?}               (fun(error:avante.acp.ACPError))
