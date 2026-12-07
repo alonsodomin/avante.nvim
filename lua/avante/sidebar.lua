@@ -259,9 +259,6 @@ function Sidebar:new(id)
     current_tool_use_extmark_id = nil,
     win_width_store = {},
     is_in_full_view = false,
-    elicitation_lines = nil,
-    elicitation_start = nil,
-    elicitation_end = nil,
   }, Sidebar)
 end
 
@@ -312,9 +309,6 @@ function Sidebar:reset()
   self.current_tool_use_extmark_id = nil
   self.win_size_store = {}
   self.is_in_full_view = false
-  self.elicitation_lines = nil
-  self.elicitation_start = nil
-  self.elicitation_end = nil
 end
 
 ---@class SidebarOpenOptions: AskOptions
@@ -453,7 +447,6 @@ function Sidebar:close(opts)
   self:delete_containers()
 
   self.old_result_lines = {}
-  self.elicitation_lines = nil
   if opts.goto_code_win and self.code and self.code.winid and api.nvim_win_is_valid(self.code.winid) then
     fn.win_gotoid(self.code.winid)
   end
@@ -2077,22 +2070,6 @@ function Sidebar:update_content(content, opts)
     self.skip_line_count = skip_line_count
   end
 
-  if self.elicitation_lines and #self.elicitation_lines > 0 then
-    local history_line_count = 0
-    for _, history_line in ipairs(history_lines) do
-      history_line_count = history_line_count + #vim.split(tostring(history_line), "\n")
-    end
-    self.elicitation_start = skip_line_count + history_line_count + 1
-    vim.list_extend(history_lines, self.elicitation_lines)
-    local elicitation_line_count = 0
-    for _, elicitation_line in ipairs(self.elicitation_lines) do
-      elicitation_line_count = elicitation_line_count + #vim.split(tostring(elicitation_line), "\n")
-    end
-    self.elicitation_end = self.elicitation_start + elicitation_line_count - 1
-  else
-    self.elicitation_start, self.elicitation_end = nil, nil
-  end
-
   local bufnr = self.containers.result.bufnr
   Utils.unlock_buf(bufnr)
 
@@ -3113,9 +3090,6 @@ end
 ---@param project_root? string
 function Sidebar:reload_chat_history(filename, project_root)
   self.token_count = nil
-  self.elicitation_lines = nil
-  self.elicitation_start = nil
-  self.elicitation_end = nil
   if not self.code.bufnr or not api.nvim_buf_is_valid(self.code.bufnr) then return end
   project_root = project_root or Utils.root.get({ buf = self.code.bufnr })
   -- Keep the chat this sidebar shows as it is in memory. The project's latest chat in

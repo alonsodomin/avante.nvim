@@ -506,9 +506,6 @@ _See [config.lua#L9](./lua/avante/config.lua) for the up to date full default co
     -- auto_approve_tool_permissions = {"bash", "str_replace"}, -- Auto-approve specific tools only
     ---@type "popup" | "inline_buttons"
     confirmation_ui_style = "inline_buttons",
-    --- Whether ACP elicitation forms render inline in the sidebar or as modal popups
-    ---@type "inline" | "popup"
-    elicitation_ui_style = "inline",
     --- Whether to automatically open files and navigate to lines when ACP agent makes edits
     ---@type boolean
     acp_follow_agent_locations = true,

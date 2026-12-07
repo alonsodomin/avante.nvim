@@ -244,7 +244,6 @@ end
 ---@field confirmation_ui_style? "popup"|"inline_buttons" Tool permission confirmation UI style.
 --- popup is the original yes,all,no in a floating window
 --- inline_buttons is the new inline buttons in the sidebar
----@field elicitation_ui_style? "inline"|"popup" ACP elicitation form UI style.
 --- inline renders the form and its confirmation in the sidebar result buffer
 --- popup renders the form and a confirmation popup as floating windows
 ---@field acp_follow_agent_locations? boolean Open files and navigate to lines when ACP agents make edits.
@@ -687,7 +686,6 @@ M._defaults = {
     auto_add_current_file = true,
     add_dropped_files_to_context = true,
     confirmation_ui_style = "inline_buttons",
-    elicitation_ui_style = "inline",
     acp_follow_agent_locations = true,
   },
   ---@type avante.Config.PromptLogger

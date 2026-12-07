@@ -6,7 +6,7 @@ local stub = require("luassert.stub")
 describe("ElicitationForm", function()
   local sidebars
   local stubs
-  local original_mappings, original_windows, original_behaviour
+  local original_mappings, original_windows
 
   local function new_sidebar()
     local bufnr = vim.api.nvim_create_buf(false, true)
@@ -43,13 +43,12 @@ describe("ElicitationForm", function()
   before_each(function()
     sidebars = {}
     stubs = {}
-    original_mappings, original_windows, original_behaviour = Config.mappings, Config.windows, Config.behaviour
+    original_mappings, original_windows = Config.mappings, Config.windows
     Config.mappings = {
       cancel = { normal = { "<Esc>" } },
       confirm = { focus_window = "<C-w>f", code = "c", resp = "r", input = "i" },
     }
     Config.windows = { ask = { border = { " ", " ", " ", " ", " ", " ", " ", " " } } }
-    Config.behaviour = { elicitation_ui_style = "popup" }
   end)
 
   after_each(function()
@@ -64,7 +63,7 @@ describe("ElicitationForm", function()
         pcall(vim.api.nvim_win_close, result.winid, true)
       end
     end
-    Config.mappings, Config.windows, Config.behaviour = original_mappings, original_windows, original_behaviour
+    Config.mappings, Config.windows = original_mappings, original_windows
   end)
 
   local schema_request = {
