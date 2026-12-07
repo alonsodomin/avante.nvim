@@ -429,6 +429,7 @@ avante.Config.Behaviour                                *avante.Config.Behaviour*
         {auto_add_current_file?}              (boolean)           Automatically add the current file when opening a new chat.
         {add_dropped_files_to_context}        (boolean)           Add files pasted as paths in the input (e.g. dragged and dropped onto the terminal) to the selected files instead of inserting their path.
         {confirmation_ui_style?}              ()
+        {elicitation_ui_style?}                ()
 
 
 avante.Config.PromptLoggerKeymap              *avante.Config.PromptLoggerKeymap*

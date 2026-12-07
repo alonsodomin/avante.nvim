@@ -6,7 +6,7 @@ local stub = require("luassert.stub")
 describe("ElicitationForm", function()
   local sidebars
   local stubs
-  local original_mappings, original_windows
+  local original_mappings, original_windows, original_behaviour
 
   local function new_sidebar()
     local bufnr = vim.api.nvim_create_buf(false, true)
@@ -43,12 +43,13 @@ describe("ElicitationForm", function()
   before_each(function()
     sidebars = {}
     stubs = {}
-    original_mappings, original_windows = Config.mappings, Config.windows
+    original_mappings, original_windows, original_behaviour = Config.mappings, Config.windows, Config.behaviour
     Config.mappings = {
       cancel = { normal = { "<Esc>" } },
       confirm = { focus_window = "<C-w>f", code = "c", resp = "r", input = "i" },
     }
     Config.windows = { ask = { border = { " ", " ", " ", " ", " ", " ", " ", " " } } }
+    Config.behaviour = { elicitation_ui_style = "popup" }
   end)
 
   after_each(function()
@@ -63,7 +64,7 @@ describe("ElicitationForm", function()
         pcall(vim.api.nvim_win_close, result.winid, true)
       end
     end
-    Config.mappings, Config.windows = original_mappings, original_windows
+    Config.mappings, Config.windows, Config.behaviour = original_mappings, original_windows, original_behaviour
   end)
 
   local schema_request = {
@@ -292,7 +293,7 @@ describe("ElicitationForm", function()
     local action
     local form = open_form(sidebar, schema_request, function(value) action = value end)
 
-    vim.api.nvim_win_close(form.popup.winid, true)
+    vim.api.nvim_win_close(form.view.popup.winid, true)
 
     assert.is_true(vim.wait(500, function() return action ~= nil end, 10))
     assert.same({ action = "cancel" }, action)
@@ -371,7 +372,7 @@ describe("ElicitationForm", function()
     assert.is_nil(ElicitationForm.forms[sidebar])
   end)
 
-  it("returns to the last question when the confirm is declined", function()
+  it("returns to the first question when the confirm is declined", function()
     local sidebar = new_sidebar()
     local form = open_form(sidebar, schema_request)
     local opened = {}
@@ -391,7 +392,7 @@ describe("ElicitationForm", function()
     assert.equals(1, #opened)
     opened[1].callback("no")
 
-    assert.equals("text", form.fields[form.focus].name)
+    assert.equals("bool", form.fields[form.focus].name)
     assert.is_not_nil(ElicitationForm.forms[sidebar])
   end)
 
@@ -423,12 +424,12 @@ describe("ElicitationForm", function()
 
     form:edit()
 
-    assert.equals(form.popup.winid, vim.api.nvim_get_current_win())
-    assert.is_true(vim.bo[form.popup.bufnr].modifiable)
-    assert.is_false(vim.bo[form.popup.bufnr].readonly)
+    assert.equals(form.view.popup.winid, vim.api.nvim_get_current_win())
+    assert.is_true(vim.bo[form.view.popup.bufnr].modifiable)
+    assert.is_false(vim.bo[form.view.popup.bufnr].readonly)
     vim.cmd("noautocmd stopinsert")
     vim.api.nvim_buf_set_lines(
-      form.popup.bufnr,
+      form.view.popup.bufnr,
       form.line_map[form.focus].input - 1,
       form.line_map[form.focus].input,
       false,
@@ -442,12 +443,14 @@ describe("ElicitationForm", function()
   it("highlights the focused option and the legend keys", function()
     local sidebar = new_sidebar()
     local form = open_form(sidebar, schema_request)
-    local lines = vim.api.nvim_buf_get_lines(form.popup.bufnr, 0, -1, false)
+    local lines = vim.api.nvim_buf_get_lines(form.view.popup.bufnr, 0, -1, false)
     assert.is_true(vim.tbl_contains(lines, "Bool *"))
     assert.is_true(vim.tbl_contains(lines, "   ● Yes"))
 
     local groups = {}
-    for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(form.popup.bufnr, form._ns_id, 0, -1, { details = true })) do
+    for _, mark in
+      ipairs(vim.api.nvim_buf_get_extmarks(form.view.popup.bufnr, form.view._ns_id, 0, -1, { details = true }))
+    do
       table.insert(groups, mark[4].hl_group)
     end
 
@@ -591,11 +594,11 @@ describe("ElicitationForm", function()
 
     assert.is_not_nil(form.line_map[form.focus].input)
     form:edit()
-    assert.equals(form.popup.winid, vim.api.nvim_get_current_win())
+    assert.equals(form.view.popup.winid, vim.api.nvim_get_current_win())
     assert.equals(single.custom_index, single.selected)
     vim.cmd("noautocmd stopinsert")
     vim.api.nvim_buf_set_lines(
-      form.popup.bufnr,
+      form.view.popup.bufnr,
       form.line_map[form.focus].input - 1,
       form.line_map[form.focus].input,
       false,
@@ -613,7 +616,7 @@ describe("ElicitationForm", function()
     form.focus = 2
     multi.selected = { x = true }
     form:render()
-    local lines = vim.api.nvim_buf_get_lines(form.popup.bufnr, 0, -1, false)
+    local lines = vim.api.nvim_buf_get_lines(form.view.popup.bufnr, 0, -1, false)
 
     assert.is_true(vim.tbl_contains(lines, "   [✓] X"))
     assert.is_true(vim.tbl_contains(lines, "   [ ] Y"))

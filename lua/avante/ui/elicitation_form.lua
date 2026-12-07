@@ -29,6 +29,9 @@ local Config = require("avante.config")
 ---@field input? integer
 ---@field options table<integer, integer>
 
+---@class avante.ui.ElicitationConfirmMap
+---@field buttons integer
+
 ---@class avante.ui.ElicitationForm
 ---@field request avante.acp.ElicitationRequest
 ---@field sidebar avante.Sidebar
@@ -37,17 +40,35 @@ local Config = require("avante.config")
 ---@field focus integer
 ---@field cursor integer
 ---@field error string|nil
----@field popup table|nil
+---@field confirming boolean
+---@field confirm_focus integer
+---@field style "inline"|"popup"
+---@field view avante.ui.ElicitationPopupView|avante.ui.ElicitationInlineView
 ---@field line_map table<integer, avante.ui.ElicitationLineMap>
+---@field confirm_map avante.ui.ElicitationConfirmMap|nil
 ---@field _lines avante.ui.Line[]
----@field _ns_id integer|nil
----@field _augroup integer|nil
 ---@field _closed boolean
----@field _closing boolean
+---@field summary avante.ui.Line[]|nil
 local Form = {}
 Form.__index = Form
 
----@param def { oneOf?: avante.acp.ElicitationEnumOption[], anyOf?: avante.acp.ElicitationEnumOption[], enum?: string[]}
+---@class avante.ui.ElicitationPopupView
+---@field form avante.ui.ElicitationForm
+---@field popup NuiPopup|nil
+---@field _ns_id integer|nil
+---@field _augroup integer|nil
+---@field _closing boolean
+local PopupView = {}
+PopupView.__index = PopupView
+
+---@class avante.ui.ElicitationInlineView
+---@field form avante.ui.ElicitationForm
+---@field keys table<integer, string[]>
+---@field autocmds table<integer, integer>
+local InlineView = {}
+InlineView.__index = InlineView
+
+---@param def { oneOf?: avante.acp.ElicitationEnumOption[], anyOf?: avante.acp.ElicitationEnumOption[], enum?: string[] }
 ---@return avante.ui.ElicitationOption[]
 local function option_list(def)
   local options = {}
@@ -240,6 +261,40 @@ local function field_error(field)
   return nil
 end
 
+---@param field avante.ui.ElicitationField
+---@return string
+local function answer_text(field)
+  if field.kind == "select" then
+    if field.custom_index and field.selected == field.custom_index then return field.custom_text or "" end
+    local opt = field.options[field.selected]
+    if not opt then return "" end
+    if field.schema.type == "boolean" then return opt.value == "true" and "Yes" or "No" end
+    return opt.title or opt.value
+  end
+  if field.kind == "multiselect" then
+    local titles = {}
+    for _, opt in ipairs(field.options) do
+      if not opt.free_form and field.selected[opt.value] then table.insert(titles, opt.title or opt.value) end
+    end
+    if field.custom_key and field.custom_text ~= "" then table.insert(titles, field.custom_text) end
+    return table.concat(titles, ", ")
+  end
+  if field.kind == "text" then return field.text end
+  return ""
+end
+
+---@param fields avante.ui.ElicitationField[]
+---@return avante.ui.Line[]
+local function summary_lines(fields)
+  local lines = { Line:new({ { "# Questions" } }), Line:new({ { "" } }) }
+  for index, field in ipairs(fields) do
+    table.insert(lines, Line:new({ { string.format("## %d. %s", index, field.schema.title or field.name) } }))
+    table.insert(lines, Line:new({ { answer_text(field) } }))
+    table.insert(lines, Line:new({ { "" } }))
+  end
+  return lines
+end
+
 local M = {}
 
 ---@type table<avante.Sidebar, avante.ui.ElicitationForm>
@@ -251,12 +306,9 @@ M.queue = {}
 ---@param request avante.acp.ElicitationRequest
 ---@param sidebar avante.Sidebar
 ---@param callback fun(action: avante.acp.ElicitationAction)
-function M:open(request, sidebar, callback)
-  if not sidebar then
-    callback({ action = "cancel" })
-    return
-  end
-
+---@param style "inline"|"popup"
+---@return avante.ui.ElicitationForm
+function Form:new(request, sidebar, callback, style)
   local form = setmetatable({
     request = request,
     sidebar = sidebar,
@@ -265,24 +317,48 @@ function M:open(request, sidebar, callback)
     focus = 1,
     cursor = 1,
     error = nil,
-    popup = nil,
+    confirming = false,
+    confirm_focus = 1,
+    style = style,
     line_map = {},
+    confirm_map = nil,
     _lines = {},
-    _ns_id = nil,
-    _augroup = nil,
     _closed = false,
-    _closing = false,
+    summary = nil,
   }, Form)
-
-  if M.forms[sidebar] then
-    M.queue[sidebar] = M.queue[sidebar] or {}
-    table.insert(M.queue[sidebar], form)
-    return
-  end
-  form:show()
+  form.view = (style == "popup" and PopupView or InlineView):new(form)
+  return form
 end
 
-local function input_line(text)
+function Form:show()
+  M.forms[self.sidebar] = self
+  self.view:show()
+end
+
+function Form:render() self.view:render() end
+
+function Form:edit() self.view:edit() end
+
+function Form:sync_text() self.view:sync_text() end
+
+function Form:move_cursor() self.view:move_cursor() end
+
+function Form:bufnr() return self.view:bufnr() end
+
+function Form:winid() return self.view:winid() end
+
+function Form:set_focus() self.view:focus() end
+
+function Form:text_line(field)
+  if field.text ~= "" then return Line:new({ { "   " .. field.text, Highlights.THIRD_TITLE } }) end
+  return Line:new({
+    { "   ", Highlights.THIRD_TITLE },
+    { "(press e to answer)", Highlights.SUGGESTION },
+  })
+end
+
+function Form:free_form_line(field)
+  local text = field.custom_text or ""
   if text ~= "" then return Line:new({ { "   " .. text, Highlights.THIRD_TITLE } }) end
   return Line:new({
     { "   ", Highlights.THIRD_TITLE },
@@ -290,32 +366,57 @@ local function input_line(text)
   })
 end
 
-function Form:text_line(field) return input_line(field.text) end
-
-function Form:free_form_line(field) return input_line(field.custom_text or "") end
-
-function Form:legend_line(field)
+function Form:legend_line()
+  if self.confirming then
+    return Line:new({
+      { "  " },
+      { "<Left>/<Right>", Highlights.INLINE_HINT },
+      { " switch   " },
+      { "<CR>", Highlights.INLINE_HINT },
+      { " select   " },
+      { "y/n/c", Highlights.INLINE_HINT },
+      { " yes/no/cancel" },
+    })
+  end
   local is_last = #self.fields > 0 and self.focus >= #self.fields
   return Line:new({
     { "  " },
     { "<CR>", Highlights.INLINE_HINT },
     { is_last and " submit?   " or " next   " },
-    { "<Tab>/<S-Tab>", Highlights.INLINE_HINT },
+    { "<Left>/<Right>/h/l", Highlights.INLINE_HINT },
     { " switch   " },
+    { "<Up>/<Down>", Highlights.INLINE_HINT },
+    { " select   " },
     { "d", Highlights.INLINE_HINT },
     { " decline" },
   })
 end
 
-function Form:legend_keys_line(field)
+function Form:legend_keys_line()
+  local field = self.fields[self.focus]
   local sections = { { "  " } }
-  if field and (field.kind == "text" or field.custom_index) then
+  if not self.confirming and field and (field.kind == "text" or field.custom_index) then
     table.insert(sections, { "e", Highlights.INLINE_HINT })
     table.insert(sections, { " edit   " })
   end
   table.insert(sections, { "<Esc>", Highlights.INLINE_HINT })
   table.insert(sections, { " cancel" })
   return Line:new(sections)
+end
+
+function Form:confirm_buttons_line()
+  local focus = self.confirm_focus
+  return Line:new({
+    { "  " },
+    { " [Y]es ", function() return focus == 1 and Highlights.BUTTON_DEFAULT_HOVER or Highlights.BUTTON_DEFAULT end },
+    { "   " },
+    { " [N]o ", function() return focus == 2 and Highlights.BUTTON_DEFAULT_HOVER or Highlights.BUTTON_DEFAULT end },
+    { "   " },
+    {
+      " [C]ancel ",
+      function() return focus == 3 and Highlights.BUTTON_DEFAULT_HOVER or Highlights.BUTTON_DEFAULT end,
+    },
+  })
 end
 
 function Form:build_lines()
@@ -335,180 +436,68 @@ function Form:build_lines()
   end
   push_blank()
 
-  local field = self.fields[self.focus]
-  if field then
-    self.line_map[self.focus] = { title = line, input = nil, options = {} }
-    push(Line:new({
-      { (field.schema.title or field.name) .. (field.required and " *" or ""), Highlights.REVERSED_SUBTITLE },
-    }))
-    if field.kind == "text" then
-      self.line_map[self.focus].input = line
-      push(self:text_line(field))
-    else
-      for option_index, opt in ipairs(field.options) do
-        self.line_map[self.focus].options[option_index] = line
-        local checked = field.kind == "select" and field.selected == option_index
-          or (field.kind == "multiselect" and field.selected[opt.value])
-        local bullet = field.kind == "select" and (checked and "●" or "○") or (checked and "[✓]" or "[ ]")
-        local focused = option_index == self.cursor
-        push(Line:new({
-          { string.format("   %s %s", bullet, opt.title), focused and Highlights.BUTTON_PRIMARY_HOVER or nil },
-        }))
-        if opt.description and opt.description ~= "" then
-          push(Line:new({ { "      " .. opt.description, Highlights.SUGGESTION } }))
-        end
-      end
-      if field.custom_index then
-        self.line_map[self.focus].input = line
-        push(self:free_form_line(field))
-      end
+  if self.confirming then
+    for _, field in ipairs(self.fields) do
+      push(Line:new({
+        {
+          (field.schema.title or field.name) .. (field.required and " *" or "") .. ": ",
+          Highlights.REVERSED_SUBTITLE,
+        },
+        { answer_text(field) },
+      }))
     end
     push_blank()
+    self.confirm_map = { buttons = line }
+    push(self:confirm_buttons_line())
+  else
+    local field = self.fields[self.focus]
+    if field then
+      self.line_map[self.focus] = { title = line, input = nil, options = {} }
+      push(Line:new({
+        { (field.schema.title or field.name) .. (field.required and " *" or ""), Highlights.REVERSED_SUBTITLE },
+      }))
+      if field.kind == "text" then
+        self.line_map[self.focus].input = line
+        push(self:text_line(field))
+      else
+        for option_index, opt in ipairs(field.options) do
+          self.line_map[self.focus].options[option_index] = line
+          local checked = field.kind == "select" and field.selected == option_index
+            or (field.kind == "multiselect" and field.selected[opt.value])
+          local bullet = field.kind == "select" and (checked and "●" or "○") or (checked and "[✓]" or "[ ]")
+          local focused = option_index == self.cursor
+          push(Line:new({
+            { string.format("   %s %s", bullet, opt.title), focused and Highlights.BUTTON_PRIMARY_HOVER or nil },
+          }))
+          if opt.description and opt.description ~= "" then
+            push(Line:new({ { "      " .. opt.description, Highlights.SUGGESTION } }))
+          end
+        end
+        if field.custom_index then
+          self.line_map[self.focus].input = line
+          push(self:free_form_line(field))
+        end
+      end
+      push_blank()
+    end
   end
 
   push(Line:new({ { self.error or "", self.error and Highlights.AVANTE_TASK_FAILED or nil } }))
-  if #self.fields > 0 then
+  if self.confirming then
+    push(Line:new({ { "  Review", Highlights.AVANTE_COMMENT_FG } }))
+  elseif #self.fields > 0 then
     push(Line:new({ { string.format("  Question %d/%d", self.focus, #self.fields), Highlights.AVANTE_COMMENT_FG } }))
   end
-  push(self:legend_line(field))
-  push(self:legend_keys_line(field))
+  push(self:legend_line())
+  push(self:legend_keys_line())
   return lines
 end
 
-function Form:show()
-  M.forms[self.sidebar] = self
-  self._ns_id = vim.api.nvim_create_namespace("avante_elicitation_" .. tostring(self))
-  self._lines = self:build_lines()
-  local lines = vim.tbl_map(tostring, self._lines)
-  local height = #lines
-  local width = 60
-  local container_winid = self.sidebar.containers.result and self.sidebar.containers.result.winid
-    or vim.api.nvim_get_current_win()
-  local container_height = vim.api.nvim_win_get_height(container_winid)
-  local container_width = vim.api.nvim_win_get_width(container_winid)
-
-  self.popup = Popup({
-    relative = { type = "win", winid = container_winid },
-    position = {
-      row = math.max(0, container_height - height),
-      col = math.max(0, math.floor((container_width - width) / 2)),
-    },
-    size = { height = height, width = width },
-    enter = true,
-    focusable = true,
-    border = {
-      padding = { 0, 1 },
-      text = { top = NuiText(" " .. (self.request.message or "Question") .. " ", Highlights.CONFIRM_TITLE) },
-      style = { " ", " ", " ", " ", " ", " ", " ", " " },
-    },
-    buf_options = { filetype = "AvanteElicitation", buftype = "nofile" },
-    win_options = {
-      winfixbuf = true,
-      cursorline = false,
-      winblend = 5,
-      winhighlight = "NormalFloat:Normal,FloatBorder:Comment",
-    },
-  })
-
-  self.popup:mount()
-  Utils.unlock_buf(self.popup.bufnr)
-  vim.api.nvim_buf_set_lines(self.popup.bufnr, 0, -1, false, lines)
-  Utils.lock_buf(self.popup.bufnr)
-  self:apply_highlights()
-
-  self._augroup = vim.api.nvim_create_augroup("AvanteElicitation_" .. tostring(self), { clear = true })
-  vim.api.nvim_create_autocmd("WinClosed", {
-    group = self._augroup,
-    callback = function()
-      if self._closed or self._closing then return end
-      local popup_winid = self.popup and self.popup.winid
-      if
-        (popup_winid == nil or not vim.api.nvim_win_is_valid(popup_winid))
-        or not vim.api.nvim_win_is_valid(container_winid)
-      then
-        self:cancel()
-      end
-    end,
-  })
-  vim.api.nvim_create_autocmd("TextChangedI", {
-    group = self._augroup,
-    buffer = self.popup.bufnr,
-    callback = function() self:sync_text() end,
-  })
-  vim.api.nvim_create_autocmd("InsertLeave", {
-    group = self._augroup,
-    buffer = self.popup.bufnr,
-    callback = function()
-      if self._closed or self._closing then return end
-      Utils.lock_buf(self.popup.bufnr)
-      self:render()
-    end,
-  })
-
-  self:bind()
-  self:move_cursor()
-end
-
-function Form:apply_highlights()
-  local bufnr = self.popup and self.popup.bufnr
-  if not bufnr or not self._ns_id then return end
-  vim.api.nvim_buf_clear_namespace(bufnr, self._ns_id, 0, -1)
-  for row, line in ipairs(self._lines) do
-    line:set_highlights(self._ns_id, bufnr, row - 1)
-  end
-end
-
-function Form:render()
-  if not self.popup then return end
-  self._lines = self:build_lines()
-  Utils.unlock_buf(self.popup.bufnr)
-  vim.api.nvim_buf_set_lines(self.popup.bufnr, 0, -1, false, vim.tbl_map(tostring, self._lines))
-  Utils.lock_buf(self.popup.bufnr)
-  self:apply_highlights()
-  self:move_cursor()
-end
-
-function Form:move_cursor()
-  local winid = self.popup and self.popup.winid
-  if not winid then return end
-  local field = self.fields[self.focus]
-  if not field then return end
-  local map = self.line_map[self.focus]
-  if not map then return end
-  local target
-  if field.kind == "text" then
-    target = map.input
-  elseif field.custom_index and self.cursor == field.custom_index and map.input then
-    target = map.input
-  else
-    target = map.options[self.cursor] or map.title
-  end
-  if not target then return end
-  pcall(vim.api.nvim_win_set_cursor, winid, { target, 4 })
-end
-
-function Form:bind()
-  local bufnr = self.popup.bufnr
-  local function map(key, fn) vim.keymap.set("n", key, fn, { buffer = bufnr, nowait = true, silent = true }) end
-  for _, key in ipairs(Config.mappings.cancel.normal) do
-    map(key, function() self:cancel() end)
-  end
-  map("j", function() self:move(1) end)
-  map("k", function() self:move(-1) end)
-  map("<Down>", function() self:move(1) end)
-  map("<Up>", function() self:move(-1) end)
-  map("<Tab>", function() self:next_field(1) end)
-  map("<S-Tab>", function() self:next_field(-1) end)
-  map("<Space>", function() self:toggle() end)
-  map("<CR>", function() self:submit_step() end)
-  map("e", function() self:edit() end)
-  map("i", function() self:edit() end)
-  map("a", function() self:edit() end)
-  map("d", function() self:decline() end)
-  vim.keymap.set("i", "<CR>", function() self:submit_step() end, { buffer = bufnr, nowait = true, silent = true })
-end
-
 function Form:move(delta)
+  if self.confirming then
+    self:move_confirm(delta)
+    return
+  end
   local field = self.fields[self.focus]
   if not field or field.kind == "text" then
     self:next_field(delta)
@@ -521,13 +510,24 @@ end
 
 function Form:next_field(delta)
   if #self.fields == 0 then return end
+  if self.confirming then
+    self:move_confirm(delta)
+    return
+  end
   self.error = nil
   self.focus = (self.focus - 1 + delta) % #self.fields + 1
   self.cursor = 1
   self:render()
 end
 
+function Form:move_confirm(delta)
+  if not self.confirming then return end
+  self.confirm_focus = (self.confirm_focus - 1 + delta) % 3 + 1
+  self:render()
+end
+
 function Form:toggle()
+  if self.confirming then return end
   local field = self.fields[self.focus]
   if not field then return end
   if field.kind == "select" then
@@ -543,7 +543,11 @@ function Form:toggle()
 end
 
 function Form:submit_step()
-  if self.popup then Utils.lock_buf(self.popup.bufnr) end
+  if self.confirming then
+    self:confirm_select()
+    return
+  end
+  if self:bufnr() then Utils.lock_buf(self:bufnr()) end
   local field = self.fields[self.focus]
   if field then
     local err = field_error(field)
@@ -564,51 +568,48 @@ function Form:submit_step()
 end
 
 function Form:confirm_submit()
-  local form = self
-  Confirm:new("Submit all answers?", function(type)
-    if type == "no" then
-      form:set_focus()
-      return
-    end
-    form:accept()
-  end, { container_winid = self.popup.winid, focus = true, skip_reject_prompt = true }):open()
-end
-
-function Form:edit()
-  local field = self.fields[self.focus]
-  local map = self.line_map[self.focus]
-  if not field or not map or not map.input or not self.popup then return end
-  local text
-  if field.kind == "text" then
-    text = field.text
-  elseif field.custom_index and self.cursor == field.custom_index then
-    text = field.custom_text or ""
-    if field.kind == "select" then
-      field.selected = field.custom_index
-    elseif field.kind == "multiselect" then
-      field.selected[field.options[field.custom_index].value] = true
-    end
-  else
+  if self.style == "popup" then
+    local form = self
+    Confirm:new("Submit all answers?", function(type)
+      if type == "no" then
+        form:back_to_first()
+      else
+        form:accept()
+      end
+    end, { container_winid = self.view:winid(), focus = true, skip_reject_prompt = true }):open()
     return
   end
-  Utils.unlock_buf(self.popup.bufnr)
-  vim.api.nvim_buf_set_lines(self.popup.bufnr, map.input - 1, map.input, false, { "   " .. text })
-  vim.api.nvim_win_set_cursor(self.popup.winid, { map.input, 3 + #text })
-  vim.cmd("noautocmd startinsert!")
+  self.confirming = true
+  self.confirm_focus = 1
+  self.error = nil
+  self:render()
 end
 
-function Form:sync_text()
-  local field = self.fields[self.focus]
-  local map = self.line_map[self.focus]
-  if not field or not map or not map.input or not self.popup then return end
-  local lines = vim.api.nvim_buf_get_lines(self.popup.bufnr, map.input - 1, map.input, false)
-  local text = lines[1] or ""
-  if text:sub(1, 3) == "   " then text = text:sub(4) end
-  if field.kind == "text" then
-    field.text = text
-  elseif field.custom_index and self.cursor == field.custom_index then
-    field.custom_text = text
+function Form:back_to_first()
+  self.confirming = false
+  self.focus = 1
+  self.cursor = 1
+  self.error = nil
+  self:render()
+  self.view:focus()
+end
+
+function Form:confirm_select()
+  if self.confirm_focus == 1 then
+    self:accept()
+  elseif self.confirm_focus == 2 then
+    self:back_to_first()
+  else
+    self:cancel()
   end
+end
+
+function Form:confirm_yes()
+  if self.confirming then self:accept() end
+end
+
+function Form:confirm_no()
+  if self.confirming then self:back_to_first() end
 end
 
 function Form:accept()
@@ -637,11 +638,6 @@ function Form:accept()
   self:close({ action = "accept", content = content })
 end
 
-function Form:set_focus()
-  local winid = self.popup and self.popup.winid
-  if winid and vim.api.nvim_win_is_valid(winid) then vim.api.nvim_set_current_win(winid) end
-end
-
 function Form:decline() self:close({ action = "decline" }) end
 
 function Form:cancel() self:close({ action = "cancel" }) end
@@ -649,23 +645,35 @@ function Form:cancel() self:close({ action = "cancel" }) end
 function Form:close(action)
   if self._closed then return end
   self._closed = true
-  self.callback(action)
+  self.summary = action.action == "accept" and summary_lines(self.fields) or nil
   if M.forms[self.sidebar] == self then M.forms[self.sidebar] = nil end
-
-  if self.popup then
-    self._closing = true
-    pcall(function() self.popup:unmount() end)
-    self.popup = nil
-  end
-
-  if self._augroup then
-    pcall(vim.api.nvim_del_augroup_by_id, self._augroup)
-    self._augroup = nil
-  end
+  self.view:close()
+  self.callback(action)
 
   local queue = M.queue[self.sidebar]
   local next_form = queue and table.remove(queue, 1) or nil
   if next_form then next_form:show() end
+end
+
+---@param request avante.acp.ElicitationRequest
+---@param sidebar avante.Sidebar
+---@param callback fun(action: avante.acp.ElicitationAction)
+function M:open(request, sidebar, callback)
+  if not sidebar then
+    callback({ action = "cancel" })
+    return
+  end
+
+  local style = "inline"
+  if Config.behaviour and Config.behaviour.elicitation_ui_style == "popup" then style = "popup" end
+  local form = Form:new(request, sidebar, callback, style)
+
+  if M.forms[sidebar] then
+    M.queue[sidebar] = M.queue[sidebar] or {}
+    table.insert(M.queue[sidebar], form)
+    return
+  end
+  form:show()
 end
 
 ---@param sidebar avante.Sidebar
@@ -692,6 +700,400 @@ function M.cancel_all()
   for _, form in pairs(M.forms) do
     form:cancel()
   end
+end
+
+-- ---------------------------------------------------------------------------
+-- Popup view
+-- ---------------------------------------------------------------------------
+
+---@param form avante.ui.ElicitationForm
+---@return avante.ui.ElicitationPopupView
+function PopupView:new(form)
+  return setmetatable({ form = form, popup = nil, _ns_id = nil, _augroup = nil, _closing = false }, PopupView)
+end
+
+function PopupView:bufnr() return self.popup and self.popup.bufnr or nil end
+
+function PopupView:winid() return self.popup and self.popup.winid or nil end
+
+function PopupView:show()
+  local form = self.form
+  self._ns_id = vim.api.nvim_create_namespace("avante_elicitation_" .. tostring(form))
+  local lines = vim.tbl_map(tostring, form:build_lines())
+  local height = #lines
+  local width = 60
+  local container_winid = form.sidebar.containers.result and form.sidebar.containers.result.winid
+    or vim.api.nvim_get_current_win()
+  local container_height = vim.api.nvim_win_get_height(container_winid)
+  local container_width = vim.api.nvim_win_get_width(container_winid)
+
+  self.popup = Popup({
+    relative = { type = "win", winid = container_winid },
+    position = {
+      row = math.max(0, container_height - height),
+      col = math.max(0, math.floor((container_width - width) / 2)),
+    },
+    size = { height = height, width = width },
+    enter = true,
+    focusable = true,
+    border = {
+      padding = { 0, 1 },
+      text = { top = NuiText(" " .. (form.request.message or "Question") .. " ", Highlights.CONFIRM_TITLE) },
+      style = { " ", " ", " ", " ", " ", " ", " ", " " },
+    },
+    buf_options = { filetype = "AvanteElicitation", buftype = "nofile" },
+    win_options = {
+      winfixbuf = true,
+      cursorline = false,
+      winblend = 5,
+      winhighlight = "NormalFloat:Normal,FloatBorder:Comment",
+    },
+  })
+
+  self.popup:mount()
+
+  self._augroup = vim.api.nvim_create_augroup("AvanteElicitation_" .. tostring(form), { clear = true })
+  vim.api.nvim_create_autocmd("WinClosed", {
+    group = self._augroup,
+    callback = function()
+      if form._closed or self._closing then return end
+      local popup_winid = self.popup and self.popup.winid
+      if
+        (popup_winid == nil or not vim.api.nvim_win_is_valid(popup_winid))
+        or not vim.api.nvim_win_is_valid(container_winid)
+      then
+        form:cancel()
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd("TextChangedI", {
+    group = self._augroup,
+    buffer = self.popup.bufnr,
+    callback = function() form:sync_text() end,
+  })
+  vim.api.nvim_create_autocmd("InsertLeave", {
+    group = self._augroup,
+    buffer = self.popup.bufnr,
+    callback = function()
+      if form._closed or self._closing then return end
+      Utils.lock_buf(self.popup.bufnr)
+      form:render()
+    end,
+  })
+
+  self:bind()
+  self:render()
+end
+
+function PopupView:render()
+  local form = self.form
+  if not self.popup then return end
+  form._lines = form:build_lines()
+  Utils.unlock_buf(self.popup.bufnr)
+  vim.api.nvim_buf_set_lines(self.popup.bufnr, 0, -1, false, vim.tbl_map(tostring, form._lines))
+  Utils.lock_buf(self.popup.bufnr)
+  vim.api.nvim_buf_clear_namespace(self.popup.bufnr, self._ns_id, 0, -1)
+  for row, line in ipairs(form._lines) do
+    line:set_highlights(self._ns_id, self.popup.bufnr, row - 1)
+  end
+  self:move_cursor()
+end
+
+function PopupView:bind()
+  local form = self.form
+  local bufnr = self.popup.bufnr
+  local function map(mode, key, fn) vim.keymap.set(mode, key, fn, { buffer = bufnr, nowait = true, silent = true }) end
+  for _, key in ipairs(Config.mappings.cancel.normal) do
+    map("n", key, function() form:cancel() end)
+  end
+  map("n", "<Left>", function() form:next_field(-1) end)
+  map("n", "h", function() form:next_field(-1) end)
+  map("n", "<Right>", function() form:next_field(1) end)
+  map("n", "l", function() form:next_field(1) end)
+  map("n", "j", function() form:move(1) end)
+  map("n", "k", function() form:move(-1) end)
+  map("n", "<Down>", function() form:move(1) end)
+  map("n", "<Up>", function() form:move(-1) end)
+  map("n", "<Space>", function() form:toggle() end)
+  map("n", "<CR>", function() form:submit_step() end)
+  map("n", "e", function() form:edit() end)
+  map("n", "i", function() form:edit() end)
+  map("n", "a", function() form:edit() end)
+  map("n", "d", function() form:decline() end)
+  map("n", "y", function() form:confirm_yes() end)
+  map("n", "n", function() form:confirm_no() end)
+  map("n", "c", function()
+    if form.confirming then form:cancel() end
+  end)
+  map("i", "<CR>", function() form:submit_step() end)
+end
+
+function PopupView:edit()
+  local form = self.form
+  local field = form.fields[form.focus]
+  local map = form.line_map[form.focus]
+  if not field or not map or not map.input or not self.popup then return end
+  local text
+  if field.kind == "text" then
+    text = field.text
+  elseif field.custom_index and form.cursor == field.custom_index then
+    text = field.custom_text or ""
+    if field.kind == "select" then
+      field.selected = field.custom_index
+    elseif field.kind == "multiselect" then
+      field.selected[field.options[field.custom_index].value] = true
+    end
+  else
+    return
+  end
+  Utils.unlock_buf(self.popup.bufnr)
+  vim.api.nvim_buf_set_lines(self.popup.bufnr, map.input - 1, map.input, false, { "   " .. text })
+  vim.api.nvim_win_set_cursor(self.popup.winid, { map.input, 3 + #text })
+  vim.cmd("noautocmd startinsert!")
+end
+
+function PopupView:sync_text()
+  local form = self.form
+  local field = form.fields[form.focus]
+  local map = form.line_map[form.focus]
+  if not field or not map or not map.input or not self.popup then return end
+  local lines = vim.api.nvim_buf_get_lines(self.popup.bufnr, map.input - 1, map.input, false)
+  local text = lines[1] or ""
+  if text:sub(1, 3) == "   " then text = text:sub(4) end
+  if field.kind == "text" then
+    field.text = text
+  elseif field.custom_index and form.cursor == field.custom_index then
+    field.custom_text = text
+  end
+end
+
+function PopupView:move_cursor()
+  local form = self.form
+  local winid = self.popup and self.popup.winid
+  if not winid then return end
+  if form.confirming then
+    local map = form.confirm_map
+    if not map or not map.buttons then return end
+    local pos = form:confirm_buttons_line():get_section_pos(form.confirm_focus * 2, 0)
+    pcall(vim.api.nvim_win_set_cursor, winid, { map.buttons, pos[1] })
+    return
+  end
+  local field = form.fields[form.focus]
+  if not field then return end
+  local map = form.line_map[form.focus]
+  if not map then return end
+  local target
+  if field.kind == "text" then
+    target = map.input
+  elseif field.custom_index and form.cursor == field.custom_index and map.input then
+    target = map.input
+  else
+    target = map.options[form.cursor] or map.title
+  end
+  if not target then return end
+  pcall(vim.api.nvim_win_set_cursor, winid, { target, 4 })
+end
+
+function PopupView:focus()
+  local winid = self.popup and self.popup.winid
+  if winid and vim.api.nvim_win_is_valid(winid) then vim.api.nvim_set_current_win(winid) end
+end
+
+function PopupView:close()
+  if self.popup then
+    self._closing = true
+    pcall(function() self.popup:unmount() end)
+    self.popup = nil
+  end
+  if self._augroup then
+    pcall(vim.api.nvim_del_augroup_by_id, self._augroup)
+    self._augroup = nil
+  end
+end
+
+-- ---------------------------------------------------------------------------
+-- Inline view
+-- ---------------------------------------------------------------------------
+
+---@param form avante.ui.ElicitationForm
+---@return avante.ui.ElicitationInlineView
+function InlineView:new(form) return setmetatable({ form = form, keys = {}, autocmds = {} }, InlineView) end
+
+function InlineView:bufnr()
+  local result = self.form.sidebar.containers.result
+  return result and result.bufnr or nil
+end
+
+function InlineView:winid()
+  local result = self.form.sidebar.containers.result
+  return result and result.winid or nil
+end
+
+function InlineView:show()
+  local form = self.form
+  form._lines = form:build_lines()
+  form.sidebar.elicitation_lines = form._lines
+  self:bind()
+  form.sidebar:update_content("", { scroll = true })
+  self:move_cursor()
+end
+
+function InlineView:render()
+  local form = self.form
+  form._lines = form:build_lines()
+  form.sidebar.elicitation_lines = form._lines
+  form.sidebar:update_content("")
+  self:move_cursor()
+end
+
+function InlineView:bind()
+  local form = self.form
+  local bufnr = self:bufnr()
+  if not bufnr then return end
+  self.keys = {}
+  local function map(mode, key, fn)
+    vim.keymap.set(mode, key, fn, { buffer = bufnr, nowait = true, silent = true })
+    table.insert(self.keys, { mode, key })
+  end
+  for _, key in ipairs(Config.mappings.cancel.normal) do
+    map("n", key, function() form:cancel() end)
+  end
+  map("n", "<Left>", function() form:next_field(-1) end)
+  map("n", "h", function() form:next_field(-1) end)
+  map("n", "<Right>", function() form:next_field(1) end)
+  map("n", "l", function() form:next_field(1) end)
+  map("n", "j", function() form:move(1) end)
+  map("n", "k", function() form:move(-1) end)
+  map("n", "<Down>", function() form:move(1) end)
+  map("n", "<Up>", function() form:move(-1) end)
+  map("n", "<Space>", function() form:toggle() end)
+  map("n", "<CR>", function() form:submit_step() end)
+  map("n", "e", function() form:edit() end)
+  map("n", "i", function() form:edit() end)
+  map("n", "a", function() form:edit() end)
+  map("n", "d", function() form:decline() end)
+  map("n", "y", function() form:confirm_yes() end)
+  map("n", "n", function() form:confirm_no() end)
+  map("n", "c", function()
+    if form.confirming then form:cancel() end
+  end)
+  map("i", "<CR>", function() form:submit_step() end)
+
+  self.autocmds = {}
+  local function autocmd(event, callback)
+    local id = vim.api.nvim_create_autocmd(event, { buffer = bufnr, callback = callback })
+    table.insert(self.autocmds, id)
+  end
+  autocmd("TextChangedI", function() form:sync_text() end)
+  autocmd("InsertLeave", function()
+    if form._closed then return end
+    Utils.lock_buf(bufnr)
+    form:render()
+  end)
+end
+
+function InlineView:unbind()
+  local bufnr = self:bufnr()
+  if bufnr then
+    for _, item in ipairs(self.keys) do
+      pcall(vim.keymap.del, item[1], item[2], { buffer = bufnr })
+    end
+  end
+  self.keys = {}
+  for _, id in ipairs(self.autocmds) do
+    pcall(vim.api.nvim_del_autocmd, id)
+  end
+  self.autocmds = {}
+end
+
+function InlineView:edit()
+  local form = self.form
+  local bufnr = self:bufnr()
+  local winid = self:winid()
+  if not bufnr or not winid then return end
+  local field = form.fields[form.focus]
+  local map = form.line_map[form.focus]
+  if not field or not map or not map.input then return end
+  local text
+  if field.kind == "text" then
+    text = field.text
+  elseif field.custom_index and form.cursor == field.custom_index then
+    text = field.custom_text or ""
+    if field.kind == "select" then
+      field.selected = field.custom_index
+    elseif field.kind == "multiselect" then
+      field.selected[field.options[field.custom_index].value] = true
+    end
+  else
+    return
+  end
+  local row = form.sidebar.elicitation_start + map.input - 1
+  pcall(vim.api.nvim_set_current_win, winid)
+  Utils.unlock_buf(bufnr)
+  vim.api.nvim_buf_set_lines(bufnr, row - 1, row, false, { "   " .. text })
+  vim.api.nvim_win_set_cursor(winid, { row, 3 + #text })
+  vim.cmd("noautocmd startinsert!")
+end
+
+function InlineView:sync_text()
+  local form = self.form
+  local bufnr = self:bufnr()
+  if not bufnr then return end
+  local field = form.fields[form.focus]
+  local map = form.line_map[form.focus]
+  if not field or not map or not map.input then return end
+  local row = form.sidebar.elicitation_start + map.input
+  local lines = vim.api.nvim_buf_get_lines(bufnr, row - 1, row, false)
+  local text = lines[1] or ""
+  if text:sub(1, 3) == "   " then text = text:sub(4) end
+  if field.kind == "text" then
+    field.text = text
+  elseif field.custom_index and form.cursor == field.custom_index then
+    field.custom_text = text
+  end
+end
+
+function InlineView:move_cursor()
+  local form = self.form
+  local winid = self:winid()
+  local start = form.sidebar.elicitation_start
+  if not winid or not start then return end
+  if form.confirming then
+    local map = form.confirm_map
+    if not map or not map.buttons then return end
+    local pos = form:confirm_buttons_line():get_section_pos(form.confirm_focus * 2, 0)
+    pcall(vim.api.nvim_win_set_cursor, winid, { start + map.buttons - 1, pos[1] })
+    return
+  end
+  local field = form.fields[form.focus]
+  if not field then return end
+  local map = form.line_map[form.focus]
+  if not map then return end
+  local target
+  if field.kind == "text" then
+    target = map.input
+  elseif field.custom_index and form.cursor == field.custom_index and map.input then
+    target = map.input
+  else
+    target = map.options[form.cursor] or map.title
+  end
+  if not target then return end
+  pcall(vim.api.nvim_win_set_cursor, winid, { start + target - 1, 4 })
+end
+
+function InlineView:focus()
+  local winid = self:winid()
+  if winid and vim.api.nvim_win_is_valid(winid) then
+    vim.api.nvim_set_current_win(winid)
+    self:move_cursor()
+  end
+end
+
+function InlineView:close()
+  local form = self.form
+  self:unbind()
+  form.sidebar.elicitation_lines = form.summary
+  if form.sidebar.containers.result then form.sidebar:update_content("") end
 end
 
 return M

@@ -358,6 +358,9 @@ _请参见 [config.lua#L9](./lua/avante/config.lua) 以获取完整配置_
     enable_claude_text_editor_tool_mode = false, -- 是否启用 Claude 文本编辑器工具模式。
     ---@type "popup" | "inline_buttons"
     confirmation_ui_style = "inline_buttons",
+    -- ACP 引导表单（elicitation）的显示方式：inline 在侧边栏内联显示，popup 使用弹窗
+    ---@type "inline" | "popup"
+    elicitation_ui_style = "inline",
   },
   mappings = {
     --- @class AvanteConflictMappings
