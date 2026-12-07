@@ -103,6 +103,32 @@ describe("ElicitationForm", function()
     },
   }
 
+  local free_form_request = {
+    sessionId = "s1",
+    mode = "form",
+    message = "Free-form",
+    requestedSchema = {
+      type = "object",
+      title = "Free-form",
+      properties = {
+        single = {
+          type = "string",
+          title = "Single",
+          oneOf = { { const = "a", title = "A" }, { const = "b", title = "B" } },
+        },
+        single_custom = { type = "string", title = "Single (other)", description = "Type your own answer" },
+        multi = {
+          type = "array",
+          title = "Multi",
+          items = { anyOf = { { const = "x", title = "X" }, { const = "y", title = "Y" } } },
+        },
+        multi_other = { type = "string", title = "Multi (other)" },
+        bool = { type = "boolean", title = "Bool", default = true },
+        bool_custom = { type = "string", title = "Bool (other)" },
+      },
+    },
+  }
+
   it("builds fields from the requested schema with defaults", function()
     local sidebar = new_sidebar()
     local form = open_form(sidebar, schema_request)
@@ -428,5 +454,168 @@ describe("ElicitationForm", function()
     assert.is_true(vim.tbl_contains(groups, "AvanteButtonPrimaryHover"))
     assert.is_true(vim.tbl_contains(groups, "AvanteInlineHint"))
     assert.is_true(vim.tbl_contains(groups, "AvanteCommentFg"))
+  end)
+
+  it("folds free-form companions into their question", function()
+    local sidebar = new_sidebar()
+    local form = open_form(sidebar, free_form_request)
+
+    assert.equals(3, #form.fields)
+    assert.is_nil(field(form, "single_custom"))
+    assert.is_nil(field(form, "multi_other"))
+    assert.is_nil(field(form, "bool_custom"))
+    assert.equals("single_custom", field(form, "single").custom_key)
+    assert.equals(3, field(form, "single").custom_index)
+    assert.same({ "a", "b", "other" }, vim.tbl_map(function(opt) return opt.value end, field(form, "single").options))
+    assert.equals("multi_other", field(form, "multi").custom_key)
+    assert.equals("bool_custom", field(form, "bool").custom_key)
+  end)
+
+  it("reuses an explicit other sentinel as the free-form option", function()
+    local sidebar = new_sidebar()
+    local request = {
+      sessionId = "s1",
+      mode = "form",
+      message = "Sentinel",
+      requestedSchema = {
+        type = "object",
+        properties = {
+          q = {
+            type = "string",
+            title = "Q",
+            oneOf = { { const = "a", title = "A" }, { const = "other", title = "Other answer" } },
+          },
+          q_other = { type = "string", title = "Q (other)" },
+        },
+      },
+    }
+    local form = open_form(sidebar, request)
+
+    assert.equals(1, #form.fields)
+    assert.equals(2, #field(form, "q").options)
+    assert.equals(2, field(form, "q").custom_index)
+    assert.is_true(field(form, "q").options[2].free_form)
+    assert.equals("Other answer", field(form, "q").options[2].title)
+  end)
+
+  it("sends the free-form text as the single-select answer", function()
+    local sidebar = new_sidebar()
+    local action
+    local form = open_form(sidebar, free_form_request, function(value) action = value end)
+    local single = field(form, "single")
+    single.selected = single.custom_index
+    single.custom_text = "typed"
+
+    form:accept()
+
+    assert.equals("typed", action.content.single_custom)
+    assert.is_nil(action.content.single)
+  end)
+
+  it("keeps real multiselect picks and sends the free-form text separately", function()
+    local sidebar = new_sidebar()
+    local action
+    local form = open_form(sidebar, free_form_request, function(value) action = value end)
+    local multi = field(form, "multi")
+    multi.selected = { x = true, other = true }
+    multi.custom_text = "typed"
+
+    form:accept()
+
+    assert.same({ "x" }, action.content.multi)
+    assert.equals("typed", action.content.multi_other)
+  end)
+
+  it("counts typed free-form text as answering a required question", function()
+    local sidebar = new_sidebar()
+    local request = {
+      sessionId = "s1",
+      mode = "form",
+      message = "Required",
+      requestedSchema = {
+        type = "object",
+        properties = {
+          bool = { type = "boolean", title = "Bool", default = true },
+          bool_custom = { type = "string", title = "Bool (other)" },
+          other = { type = "string", title = "Other" },
+        },
+        required = { "bool" },
+      },
+    }
+    local form = open_form(sidebar, request)
+    local bool = field(form, "bool")
+    form.cursor = bool.custom_index
+    bool.selected = bool.custom_index
+    bool.custom_text = "typed"
+
+    form:submit_step()
+
+    assert.equals(2, form.focus)
+    assert.is_nil(form.error)
+    assert.is_not_nil(ElicitationForm.forms[sidebar])
+  end)
+
+  it("blocks a required question answered only by an empty free-form option", function()
+    local sidebar = new_sidebar()
+    local request = {
+      sessionId = "s1",
+      mode = "form",
+      message = "Required",
+      requestedSchema = {
+        type = "object",
+        properties = {
+          bool = { type = "boolean", title = "Bool", default = true },
+          bool_custom = { type = "string", title = "Bool (other)" },
+        },
+        required = { "bool" },
+      },
+    }
+    local form = open_form(sidebar, request)
+    local bool = field(form, "bool")
+    form.cursor = bool.custom_index
+    bool.selected = bool.custom_index
+
+    form:submit_step()
+
+    assert.equals(1, form.focus)
+    assert.is_not_nil(form.error)
+  end)
+
+  it("edits the always-visible free-form input inline", function()
+    local sidebar = new_sidebar()
+    local form = open_form(sidebar, free_form_request)
+    local single = field(form, "single")
+    form.focus = 3
+    form.cursor = single.custom_index
+    form:render()
+
+    assert.is_not_nil(form.line_map[form.focus].input)
+    form:edit()
+    assert.equals(form.popup.winid, vim.api.nvim_get_current_win())
+    assert.equals(single.custom_index, single.selected)
+    vim.cmd("noautocmd stopinsert")
+    vim.api.nvim_buf_set_lines(
+      form.popup.bufnr,
+      form.line_map[form.focus].input - 1,
+      form.line_map[form.focus].input,
+      false,
+      { "   typed" }
+    )
+    form:sync_text()
+
+    assert.equals("typed", single.custom_text)
+  end)
+
+  it("renders a tick for selected multiselect options", function()
+    local sidebar = new_sidebar()
+    local form = open_form(sidebar, free_form_request)
+    local multi = field(form, "multi")
+    form.focus = 2
+    multi.selected = { x = true }
+    form:render()
+    local lines = vim.api.nvim_buf_get_lines(form.popup.bufnr, 0, -1, false)
+
+    assert.is_true(vim.tbl_contains(lines, "   [✓] X"))
+    assert.is_true(vim.tbl_contains(lines, "   [ ] Y"))
   end)
 end)
