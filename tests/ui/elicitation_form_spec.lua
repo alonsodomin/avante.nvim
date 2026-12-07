@@ -1,0 +1,265 @@
+local Config = require("avante.config")
+local ElicitationForm = require("avante.ui.elicitation_form")
+
+describe("ElicitationForm", function()
+  local sidebars
+  local original_mappings, original_windows
+
+  local function new_sidebar()
+    local bufnr = vim.api.nvim_create_buf(false, true)
+    local winid = vim.api.nvim_open_win(bufnr, false, {
+      relative = "editor",
+      row = 1,
+      col = 1,
+      width = 60,
+      height = 12,
+      style = "minimal",
+    })
+    local sidebar = {
+      containers = { result = { winid = winid, bufnr = bufnr } },
+      scroll = false,
+      _history_cache_invalidated = false,
+      update_content = function() end,
+    }
+    table.insert(sidebars, sidebar)
+    return sidebar
+  end
+
+  local function open_form(sidebar, request, callback)
+    ElicitationForm:open(request, sidebar, callback or function() end)
+    return ElicitationForm.forms[sidebar]
+  end
+
+  local function field(form, name)
+    for _, item in ipairs(form.fields) do
+      if item.name == name then return item end
+    end
+    return nil
+  end
+
+  before_each(function()
+    sidebars = {}
+    original_mappings, original_windows = Config.mappings, Config.windows
+    Config.mappings = { cancel = { normal = { "<Esc>" } } }
+    Config.windows = { ask = { border = { " ", " ", " ", " ", " ", " ", " ", " " } } }
+  end)
+
+  after_each(function()
+    ElicitationForm.cancel_all()
+    ElicitationForm.forms, ElicitationForm.queue = {}, {}
+    for _, sidebar in ipairs(sidebars) do
+      local result = sidebar.containers.result
+      if result.winid and vim.api.nvim_win_is_valid(result.winid) then
+        pcall(vim.api.nvim_win_close, result.winid, true)
+      end
+    end
+    Config.mappings, Config.windows = original_mappings, original_windows
+  end)
+
+  local schema_request = {
+    sessionId = "s1",
+    mode = "form",
+    message = "Pick some values",
+    requestedSchema = {
+      type = "object",
+      title = "Pick",
+      required = { "single", "multi", "text", "bool", "num", "int" },
+      properties = {
+        single = {
+          type = "string",
+          title = "Single",
+          oneOf = {
+            { const = "a", title = "A" },
+            { const = "b", title = "B" },
+          },
+          default = "b",
+        },
+        multi = {
+          type = "array",
+          title = "Multi",
+          items = {
+            anyOf = {
+              { const = "x", title = "X" },
+              { const = "y", title = "Y" },
+            },
+          },
+          default = { "x" },
+        },
+        text = { type = "string", title = "Text", default = "hello" },
+        bool = { type = "boolean", title = "Bool", default = true },
+        num = { type = "number", title = "Num", default = 1.5 },
+        int = { type = "integer", title = "Int", default = 3 },
+      },
+    },
+  }
+
+  it("builds fields from the requested schema with defaults", function()
+    local sidebar = new_sidebar()
+    local form = open_form(sidebar, schema_request)
+
+    assert.equals(6, #form.fields)
+    assert.equals("select", field(form, "single").kind)
+    assert.equals(2, field(form, "single").selected)
+    assert.same({ "a", "b" }, {
+      field(form, "single").options[1].value,
+      field(form, "single").options[2].value,
+    })
+    assert.equals("multiselect", field(form, "multi").kind)
+    assert.is_true(field(form, "multi").selected["x"])
+    assert.is_nil(field(form, "multi").selected["y"])
+    assert.equals("text", field(form, "text").kind)
+    assert.equals("hello", field(form, "text").text)
+    assert.equals("select", field(form, "bool").kind)
+    assert.equals(1, field(form, "bool").selected)
+    assert.equals("text", field(form, "num").kind)
+    assert.equals("1.5", field(form, "num").text)
+    assert.equals("text", field(form, "int").kind)
+    assert.equals("3", field(form, "int").text)
+  end)
+
+  it("accepts and maps select, multiselect, text, boolean and number fields", function()
+    local sidebar = new_sidebar()
+    local action
+    local form = open_form(sidebar, schema_request, function(value) action = value end)
+
+    field(form, "single").selected = 1
+    field(form, "multi").selected = { x = true, y = true }
+    field(form, "text").text = "custom"
+    field(form, "bool").selected = 2
+    field(form, "num").text = "2.5"
+    field(form, "int").text = "4"
+
+    form:accept()
+
+    assert.same({
+      action = "accept",
+      content = {
+        single = "a",
+        multi = { "x", "y" },
+        text = "custom",
+        bool = false,
+        num = 2.5,
+        int = 4,
+      },
+    }, action)
+    assert.is_nil(ElicitationForm.forms[sidebar])
+  end)
+
+  it("omits unanswered optional fields", function()
+    local sidebar = new_sidebar()
+    local action
+    local request = {
+      sessionId = "s1",
+      mode = "form",
+      message = "Optional",
+      requestedSchema = {
+        type = "object",
+        properties = {
+          optional = { type = "string", title = "Optional" },
+          required = { type = "string", title = "Required" },
+        },
+        required = { "required" },
+      },
+    }
+    local form = open_form(sidebar, request, function(value) action = value end)
+
+    field(form, "required").text = "answer"
+
+    form:accept()
+
+    assert.same({ action = "accept", content = { required = "answer" } }, action)
+  end)
+
+  it("blocks accept and reports an error when a required field is empty", function()
+    local sidebar = new_sidebar()
+    local action
+    local form = open_form(sidebar, schema_request, function(value) action = value end)
+
+    field(form, "text").text = ""
+
+    form:accept()
+
+    assert.is_nil(action)
+    assert.is_not_nil(form.error)
+    assert.is_false(form._closed)
+
+    field(form, "text").text = "filled"
+    form:accept()
+
+    assert.equals("accept", action.action)
+    assert.equals("filled", action.content.text)
+  end)
+
+  it("queues a second form and shows it after the first closes", function()
+    local sidebar = new_sidebar()
+    local first = open_form(sidebar, schema_request, function() end)
+    ElicitationForm:open(schema_request, sidebar, function() end)
+    local second = ElicitationForm.queue[sidebar][1]
+
+    assert.equals(first, ElicitationForm.forms[sidebar])
+    assert.equals(1, #ElicitationForm.queue[sidebar])
+
+    first:decline()
+
+    assert.equals(second, ElicitationForm.forms[sidebar])
+    assert.equals(0, #ElicitationForm.queue[sidebar])
+  end)
+
+  it("declines and cancels with the matching action", function()
+    local sidebar = new_sidebar()
+    local declined, cancelled
+    local form = open_form(sidebar, schema_request, function(value) declined = value end)
+    form:decline()
+    assert.same({ action = "decline" }, declined)
+
+    form = open_form(sidebar, schema_request, function(value) cancelled = value end)
+    form:cancel()
+    assert.same({ action = "cancel" }, cancelled)
+  end)
+
+  it("cancel(sidebar) settles the open form and flushes the queue", function()
+    local sidebar = new_sidebar()
+    local actions = {}
+    local record = function(value) table.insert(actions, value) end
+    open_form(sidebar, schema_request, record)
+    open_form(sidebar, schema_request, record)
+
+    ElicitationForm.cancel(sidebar)
+
+    assert.same({ { action = "cancel" }, { action = "cancel" } }, actions)
+    assert.is_nil(ElicitationForm.forms[sidebar])
+    assert.same({}, ElicitationForm.queue[sidebar])
+  end)
+
+  it("cancel_all settles every open and queued form", function()
+    local first_sidebar = new_sidebar()
+    local second_sidebar = new_sidebar()
+    local actions = {}
+    local record = function(value) table.insert(actions, value) end
+
+    open_form(first_sidebar, schema_request, record)
+    open_form(first_sidebar, schema_request, record)
+    open_form(second_sidebar, schema_request, record)
+
+    ElicitationForm.cancel_all()
+
+    assert.equals(3, #actions)
+    for _, action in ipairs(actions) do
+      assert.same({ action = "cancel" }, action)
+    end
+    assert.is_nil(ElicitationForm.forms[first_sidebar])
+    assert.is_nil(ElicitationForm.forms[second_sidebar])
+  end)
+
+  it("settles the form when the popup window is closed directly", function()
+    local sidebar = new_sidebar()
+    local action
+    local form = open_form(sidebar, schema_request, function(value) action = value end)
+
+    vim.api.nvim_win_close(form.popup.winid, true)
+
+    assert.is_true(vim.wait(500, function() return action ~= nil end, 10))
+    assert.same({ action = "cancel" }, action)
+    assert.is_nil(ElicitationForm.forms[sidebar])
+  end)
+end)

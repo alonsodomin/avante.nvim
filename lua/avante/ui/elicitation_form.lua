@@ -202,8 +202,9 @@ function Form:show()
     group = self._augroup,
     callback = function()
       if self._closed or self._closing then return end
+      local popup_winid = self.popup and self.popup.winid
       if
-        (self.popup and not vim.api.nvim_win_is_valid(self.popup.winid))
+        (popup_winid == nil or not vim.api.nvim_win_is_valid(popup_winid))
         or not vim.api.nvim_win_is_valid(container_winid)
       then
         self:cancel()
@@ -267,12 +268,13 @@ function Form:render()
 end
 
 function Form:move_cursor()
-  if not self.popup then return end
+  local winid = self.popup and self.popup.winid
+  if not winid then return end
   local field = self.fields[self.focus]
   if not field then return end
   local map = self.line_map[self.focus]
   local line = field.kind == "text" and map.title or (map.options[self.cursor] or map.title)
-  pcall(vim.api.nvim_win_set_cursor, self.popup.winid, { line, 4 })
+  pcall(vim.api.nvim_win_set_cursor, winid, { line, 4 })
 end
 
 function Form:bind()
@@ -393,7 +395,8 @@ function Form:accept()
 end
 
 function Form:set_focus()
-  if self.popup and vim.api.nvim_win_is_valid(self.popup.winid) then vim.api.nvim_set_current_win(self.popup.winid) end
+  local winid = self.popup and self.popup.winid
+  if winid and vim.api.nvim_win_is_valid(winid) then vim.api.nvim_set_current_win(winid) end
 end
 
 function Form:decline() self:close({ action = "decline" }) end
@@ -407,10 +410,8 @@ function Form:close(action)
   if M.forms[self.sidebar] == self then M.forms[self.sidebar] = nil end
 
   if self.popup then
-    if vim.api.nvim_win_is_valid(self.popup.winid) then
-      self._closing = true
-      self.popup:unmount()
-    end
+    self._closing = true
+    pcall(function() self.popup:unmount() end)
     self.popup = nil
   end
 
