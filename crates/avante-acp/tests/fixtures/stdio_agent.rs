@@ -60,6 +60,14 @@ fn kilobyte_updates(stdout: &mut impl Write, count: usize) {
     }
 }
 
+fn elicitation_form_request() -> &'static str {
+    r#"{"jsonrpc":"2.0","id":103,"method":"elicitation/create","params":{"sessionId":"s1","mode":"form","message":"Which path?","requestedSchema":{"type":"object","properties":{"strategy":{"type":"string","title":"Strategy","oneOf":[{"const":"conservative","title":"Conservative"},{"const":"balanced","title":"Balanced"}],"default":"balanced"}},"required":["strategy"]}}}"#
+}
+
+fn elicitation_url_request() -> &'static str {
+    r#"{"jsonrpc":"2.0","id":103,"method":"elicitation/create","params":{"sessionId":"s1","mode":"url","elicitationId":"el1","url":"https://example.com"}}"#
+}
+
 fn main() {
     let stdin = io::stdin();
     let mut stdout = io::stdout().lock();
@@ -85,6 +93,92 @@ fn main() {
         if scenario == "notices" && line.contains("\"method\":\"initialize\"") {
             assert!(line.contains("\"notices\":{}"));
             assert!(!line.contains("\"compaction\""));
+        }
+        if scenario.starts_with("elicitation") && line.contains("\"method\":\"initialize\"") {
+            assert!(line.contains("\"elicitation\":{\"form\":{}}"));
+        }
+        if scenario == "elicitation" && line.contains("\"method\":\"session/prompt\"") {
+            pending_prompt_id = Some(request_id(&line).to_string());
+            pending_client_responses = 1;
+            send(&mut stdout, elicitation_form_request());
+            continue;
+        }
+        if scenario == "elicitation" && line.contains("\"id\":103") {
+            assert!(line.contains("\"action\":\"accept\""));
+            assert!(line.contains("\"strategy\":\"balanced\""));
+            pending_client_responses -= 1;
+            if pending_client_responses == 0 {
+                send(
+                    &mut stdout,
+                    r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"live"}}}}"#,
+                );
+                respond(
+                    &mut stdout,
+                    pending_prompt_id.take().as_deref().unwrap(),
+                    r#"{"stopReason":"end_turn"}"#,
+                );
+            }
+            continue;
+        }
+        if scenario == "elicitation-cancel" && line.contains("\"method\":\"session/prompt\"") {
+            pending_prompt_id = Some(request_id(&line).to_string());
+            pending_cancel_messages = 2;
+            send(&mut stdout, elicitation_form_request());
+            continue;
+        }
+        if scenario == "elicitation-cancel"
+            && (line.contains("\"id\":103") || line.contains("\"method\":\"session/cancel\""))
+        {
+            if line.contains("\"id\":103") {
+                assert!(line.contains("\"action\":\"cancel\""));
+            } else {
+                assert!(line.contains("\"sessionId\":\"s1\""));
+            }
+            pending_cancel_messages -= 1;
+            if pending_cancel_messages == 0 {
+                respond(
+                    &mut stdout,
+                    pending_prompt_id.take().as_deref().unwrap(),
+                    r#"{"stopReason":"cancelled"}"#,
+                );
+            }
+            continue;
+        }
+        if scenario == "elicitation-no-handler" && line.contains("\"method\":\"session/prompt\"") {
+            pending_prompt_id = Some(request_id(&line).to_string());
+            pending_client_responses = 1;
+            send(&mut stdout, elicitation_form_request());
+            continue;
+        }
+        if scenario == "elicitation-no-handler" && line.contains("\"id\":103") {
+            assert!(line.contains("\"code\":-32602"));
+            pending_client_responses -= 1;
+            if pending_client_responses == 0 {
+                respond(
+                    &mut stdout,
+                    pending_prompt_id.take().as_deref().unwrap(),
+                    r#"{"stopReason":"end_turn"}"#,
+                );
+            }
+            continue;
+        }
+        if scenario == "elicitation-url" && line.contains("\"method\":\"session/prompt\"") {
+            pending_prompt_id = Some(request_id(&line).to_string());
+            pending_client_responses = 1;
+            send(&mut stdout, elicitation_url_request());
+            continue;
+        }
+        if scenario == "elicitation-url" && line.contains("\"id\":103") {
+            assert!(line.contains("\"code\":-32602"));
+            pending_client_responses -= 1;
+            if pending_client_responses == 0 {
+                respond(
+                    &mut stdout,
+                    pending_prompt_id.take().as_deref().unwrap(),
+                    r#"{"stopReason":"end_turn"}"#,
+                );
+            }
+            continue;
         }
         if scenario == "request-cancel" {
             if line.contains("\"method\":\"session/prompt\"") {

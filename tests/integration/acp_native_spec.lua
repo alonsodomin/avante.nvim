@@ -269,6 +269,88 @@ describe("ACP native integration", function()
     stop(client)
   end)
 
+  it("round trips a form elicitation through the native module", function()
+    local request
+    local client, ws = new_client("elicitation", {
+      on_elicitation = function(value, done)
+        request = value
+        done({ action = "accept", content = { strategy = "balanced" } })
+      end,
+    })
+    assert.is_nil(connect(client))
+    local _, load_err = load_session(client, ws.root)
+    assert.is_nil(load_err)
+
+    local result, prompt_err = operation(
+      "elicitation prompt",
+      function(done) client:send_prompt("s1", { { type = "text", text = "exercise" } }, done) end
+    )
+    assert.is_nil(prompt_err)
+    assert.equals("end_turn", result.stopReason)
+    assert.equals("form", request.mode)
+    assert.equals("Which path?", request.message)
+    assert.equals("conservative", request.requestedSchema.properties.strategy.oneOf[1].const)
+    assert.equals("balanced", request.requestedSchema.properties.strategy.default)
+    stop(client)
+  end)
+
+  it("cancels a pending elicitation when the session is cancelled", function()
+    local elicitation_seen = false
+    local client, ws = new_client("elicitation-cancel", {
+      on_elicitation = function(_, done) elicitation_seen = true end,
+    })
+    assert.is_nil(connect(client))
+    local _, load_err = load_session(client, ws.root)
+    assert.is_nil(load_err)
+
+    local prompt_done = false
+    local result, prompt_err
+    client:send_prompt("s1", { { type = "text", text = "wait" } }, function(value, err)
+      result, prompt_err = value, err
+      prompt_done = true
+    end)
+    wait_for("pending elicitation", function() return elicitation_seen end)
+    client:cancel_session("s1")
+    wait_for("cancelled prompt", function() return prompt_done end)
+    assert.is_nil(prompt_err)
+    assert.equals("cancelled", result.stopReason)
+    stop(client)
+  end)
+
+  it("rejects an elicitation when no handler is configured", function()
+    local client, ws = new_client("elicitation-no-handler")
+    assert.is_nil(connect(client))
+    local _, load_err = load_session(client, ws.root)
+    assert.is_nil(load_err)
+
+    local result, prompt_err = operation(
+      "elicitation without handler",
+      function(done) client:send_prompt("s1", { { type = "text", text = "exercise" } }, done) end
+    )
+    assert.is_nil(prompt_err)
+    assert.equals("end_turn", result.stopReason)
+    stop(client)
+  end)
+
+  it("rejects a url elicitation before invoking a handler", function()
+    local handler_calls = 0
+    local client, ws = new_client("elicitation-url", {
+      on_elicitation = function() handler_calls = handler_calls + 1 end,
+    })
+    assert.is_nil(connect(client))
+    local _, load_err = load_session(client, ws.root)
+    assert.is_nil(load_err)
+
+    local result, prompt_err = operation(
+      "url elicitation",
+      function(done) client:send_prompt("s1", { { type = "text", text = "exercise" } }, done) end
+    )
+    assert.is_nil(prompt_err)
+    assert.equals("end_turn", result.stopReason)
+    assert.equals(0, handler_calls)
+    stop(client)
+  end)
+
   it("paginates session lists and reports a repeated cursor", function()
     local client, ws = new_client("list-pages")
     assert.is_nil(connect(client))
