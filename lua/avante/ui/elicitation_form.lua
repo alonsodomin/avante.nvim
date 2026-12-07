@@ -10,6 +10,7 @@ local Config = require("avante.config")
 ---@field title string
 ---@field description? string
 ---@field value string
+---@field free_form? boolean
 
 ---@class avante.ui.ElicitationField
 ---@field name string
@@ -19,6 +20,9 @@ local Config = require("avante.config")
 ---@field options avante.ui.ElicitationOption[]
 ---@field selected integer|table<string, boolean>|nil
 ---@field text string
+---@field custom_key? string
+---@field custom_text? string
+---@field custom_index? integer
 
 ---@class avante.ui.ElicitationLineMap
 ---@field title integer
@@ -60,6 +64,44 @@ local function option_list(def)
   return options
 end
 
+---@param schema avante.acp.ElicitationSchema
+---@param name string
+---@return string|nil
+local function free_form_stem(schema, name)
+  local prop = schema.properties[name]
+  if not prop or prop.type ~= "string" or prop.enum or prop.oneOf then return nil end
+  for _, suffix in ipairs({ "_other", "_custom", "__other" }) do
+    if name:sub(-#suffix) == suffix then
+      local stem = name:sub(1, #name - #suffix)
+      if stem ~= "" and schema.properties[stem] then return stem end
+    end
+  end
+  return nil
+end
+
+---@param parent avante.ui.ElicitationField
+---@param companion avante.ui.ElicitationField
+local function attach_free_form(parent, companion)
+  parent.custom_key = companion.name
+  parent.custom_text = companion.text
+  for index, opt in ipairs(parent.options) do
+    if opt.value:lower() == "other" then
+      opt.free_form = true
+      parent.custom_index = index
+      break
+    end
+  end
+  if not parent.custom_index then
+    table.insert(parent.options, {
+      value = "other",
+      title = companion.schema.title or "Other...",
+      description = companion.schema.description,
+      free_form = true,
+    })
+    parent.custom_index = #parent.options
+  end
+end
+
 ---@param request avante.acp.ElicitationRequest
 ---@return avante.ui.ElicitationField[]
 local function build_fields(request)
@@ -76,6 +118,7 @@ local function build_fields(request)
   table.sort(names)
 
   local fields = {}
+  local by_name = {}
   for _, name in ipairs(names) do
     local prop = schema.properties[name]
     local field = {
@@ -122,9 +165,23 @@ local function build_fields(request)
       field.kind = "text"
       field.text = prop.default and tostring(prop.default) or ""
     end
-    if field.kind then table.insert(fields, field) end
+    if field.kind then
+      table.insert(fields, field)
+      by_name[name] = field
+    end
   end
-  return fields
+
+  local folded = {}
+  for _, field in ipairs(fields) do
+    local stem = free_form_stem(schema, field.name)
+    local parent = stem and by_name[stem]
+    if parent and (parent.kind == "select" or parent.kind == "multiselect") then
+      attach_free_form(parent, field)
+    else
+      table.insert(folded, field)
+    end
+  end
+  return folded
 end
 
 ---@param field avante.ui.ElicitationField
@@ -132,14 +189,14 @@ end
 local function field_value(field)
   if field.kind == "select" then
     local opt = field.options[field.selected]
-    if not opt then return nil end
+    if not opt or opt.free_form then return nil end
     if field.schema.type == "boolean" then return opt.value == "true" end
     return opt.value
   end
   if field.kind == "multiselect" then
     local values = {}
     for _, opt in ipairs(field.options) do
-      if field.selected[opt.value] then table.insert(values, opt.value) end
+      if not opt.free_form and field.selected[opt.value] then table.insert(values, opt.value) end
     end
     if #values == 0 then return nil end
     return values
@@ -156,12 +213,30 @@ local function field_value(field)
 end
 
 ---@param field avante.ui.ElicitationField
+---@return boolean
+local function free_form_chosen(field)
+  if not field.custom_index then return false end
+  local opt = field.options[field.custom_index]
+  if not opt then return false end
+  if field.kind == "select" then return field.selected == field.custom_index end
+  if field.kind == "multiselect" then return field.selected[opt.value] == true end
+  return false
+end
+
+---@param field avante.ui.ElicitationField
+---@return boolean
+local function field_answered(field)
+  if field.custom_key and free_form_chosen(field) and field.custom_text ~= "" then return true end
+  return field_value(field) ~= nil
+end
+
+---@param field avante.ui.ElicitationField
 ---@return string|nil
 local function field_error(field)
   local label = field.schema.title or field.name
-  local value, err = field_value(field)
+  local _, err = field_value(field)
   if err == "number" then return "Please enter a number: " .. label end
-  if field.required and value == nil then return "Please answer: " .. label end
+  if field.required and not field_answered(field) then return "Please answer: " .. label end
   return nil
 end
 
@@ -207,13 +282,17 @@ function M:open(request, sidebar, callback)
   form:show()
 end
 
-function Form:text_line(field)
-  if field.text ~= "" then return Line:new({ { "   " .. field.text, Highlights.THIRD_TITLE } }) end
+local function input_line(text)
+  if text ~= "" then return Line:new({ { "   " .. text, Highlights.THIRD_TITLE } }) end
   return Line:new({
     { "   ", Highlights.THIRD_TITLE },
     { "(press e to answer)", Highlights.SUGGESTION },
   })
 end
+
+function Form:text_line(field) return input_line(field.text) end
+
+function Form:free_form_line(field) return input_line(field.custom_text or "") end
 
 function Form:legend_line(field)
   local is_last = #self.fields > 0 and self.focus >= #self.fields
@@ -230,7 +309,7 @@ end
 
 function Form:legend_keys_line(field)
   local sections = { { "  " } }
-  if field and field.kind == "text" then
+  if field and (field.kind == "text" or field.custom_index) then
     table.insert(sections, { "e", Highlights.INLINE_HINT })
     table.insert(sections, { " edit   " })
   end
@@ -270,7 +349,7 @@ function Form:build_lines()
         self.line_map[self.focus].options[option_index] = line
         local checked = field.kind == "select" and field.selected == option_index
           or (field.kind == "multiselect" and field.selected[opt.value])
-        local bullet = field.kind == "select" and (checked and "●" or "○") or (checked and "[x]" or "[ ]")
+        local bullet = field.kind == "select" and (checked and "●" or "○") or (checked and "[✓]" or "[ ]")
         local focused = option_index == self.cursor
         push(Line:new({
           { string.format("   %s %s", bullet, opt.title), focused and Highlights.BUTTON_PRIMARY_HOVER or nil },
@@ -278,6 +357,10 @@ function Form:build_lines()
         if opt.description and opt.description ~= "" then
           push(Line:new({ { "      " .. opt.description, Highlights.SUGGESTION } }))
         end
+      end
+      if field.custom_index then
+        self.line_map[self.focus].input = line
+        push(self:free_form_line(field))
       end
     end
     push_blank()
@@ -392,7 +475,14 @@ function Form:move_cursor()
   if not field then return end
   local map = self.line_map[self.focus]
   if not map then return end
-  local target = field.kind == "text" and map.input or (map.options[self.cursor] or map.title)
+  local target
+  if field.kind == "text" then
+    target = map.input
+  elseif field.custom_index and self.cursor == field.custom_index and map.input then
+    target = map.input
+  else
+    target = map.options[self.cursor] or map.title
+  end
   if not target then return end
   pcall(vim.api.nvim_win_set_cursor, winid, { target, 4 })
 end
@@ -487,21 +577,38 @@ end
 function Form:edit()
   local field = self.fields[self.focus]
   local map = self.line_map[self.focus]
-  if not field or field.kind ~= "text" or not map or not map.input or not self.popup then return end
+  if not field or not map or not map.input or not self.popup then return end
+  local text
+  if field.kind == "text" then
+    text = field.text
+  elseif field.custom_index and self.cursor == field.custom_index then
+    text = field.custom_text or ""
+    if field.kind == "select" then
+      field.selected = field.custom_index
+    elseif field.kind == "multiselect" then
+      field.selected[field.options[field.custom_index].value] = true
+    end
+  else
+    return
+  end
   Utils.unlock_buf(self.popup.bufnr)
-  vim.api.nvim_buf_set_lines(self.popup.bufnr, map.input - 1, map.input, false, { "   " .. field.text })
-  vim.api.nvim_win_set_cursor(self.popup.winid, { map.input, 3 + #field.text })
+  vim.api.nvim_buf_set_lines(self.popup.bufnr, map.input - 1, map.input, false, { "   " .. text })
+  vim.api.nvim_win_set_cursor(self.popup.winid, { map.input, 3 + #text })
   vim.cmd("noautocmd startinsert!")
 end
 
 function Form:sync_text()
   local field = self.fields[self.focus]
   local map = self.line_map[self.focus]
-  if not field or field.kind ~= "text" or not map or not map.input or not self.popup then return end
+  if not field or not map or not map.input or not self.popup then return end
   local lines = vim.api.nvim_buf_get_lines(self.popup.bufnr, map.input - 1, map.input, false)
   local text = lines[1] or ""
   if text:sub(1, 3) == "   " then text = text:sub(4) end
-  field.text = text
+  if field.kind == "text" then
+    field.text = text
+  elseif field.custom_index and self.cursor == field.custom_index then
+    field.custom_text = text
+  end
 end
 
 function Form:accept()
@@ -514,10 +621,13 @@ function Form:accept()
       return
     end
     if value ~= nil then content[field.name] = value end
+    if field.custom_key and free_form_chosen(field) and field.custom_text ~= "" then
+      content[field.custom_key] = field.custom_text
+    end
   end
 
   for _, field in ipairs(self.fields) do
-    if field.required and content[field.name] == nil then
+    if field.required and not field_answered(field) then
       self.error = "Please answer: " .. (field.schema.title or field.name)
       self:render()
       return
