@@ -1,8 +1,11 @@
 local Config = require("avante.config")
 local ElicitationForm = require("avante.ui.elicitation_form")
+local Confirm = require("avante.ui.confirm")
+local stub = require("luassert.stub")
 
 describe("ElicitationForm", function()
   local sidebars
+  local stubs
   local original_mappings, original_windows
 
   local function new_sidebar()
@@ -39,12 +42,19 @@ describe("ElicitationForm", function()
 
   before_each(function()
     sidebars = {}
+    stubs = {}
     original_mappings, original_windows = Config.mappings, Config.windows
-    Config.mappings = { cancel = { normal = { "<Esc>" } } }
+    Config.mappings = {
+      cancel = { normal = { "<Esc>" } },
+      confirm = { focus_window = "<C-w>f", code = "c", resp = "r", input = "i" },
+    }
     Config.windows = { ask = { border = { " ", " ", " ", " ", " ", " ", " ", " " } } }
   end)
 
   after_each(function()
+    for _, replacement in ipairs(stubs) do
+      replacement:revert()
+    end
     ElicitationForm.cancel_all()
     ElicitationForm.forms, ElicitationForm.queue = {}, {}
     for _, sidebar in ipairs(sidebars) do
@@ -261,5 +271,162 @@ describe("ElicitationForm", function()
     assert.is_true(vim.wait(500, function() return action ~= nil end, 10))
     assert.same({ action = "cancel" }, action)
     assert.is_nil(ElicitationForm.forms[sidebar])
+  end)
+
+  it("shows one question at a time and navigates with Tab", function()
+    local sidebar = new_sidebar()
+    local form = open_form(sidebar, schema_request)
+
+    assert.equals("bool", form.fields[form.focus].name)
+    form:submit_step()
+    assert.equals("int", form.fields[form.focus].name)
+    assert.equals(1, form.cursor)
+    form:next_field(1)
+    assert.equals("multi", form.fields[form.focus].name)
+    form:next_field(-1)
+    assert.equals("int", form.fields[form.focus].name)
+    form:next_field(-1)
+    assert.equals("bool", form.fields[form.focus].name)
+    form:next_field(-1)
+    assert.equals("text", form.fields[form.focus].name)
+  end)
+
+  it("keeps an invalid required question in place", function()
+    local sidebar = new_sidebar()
+    local request = {
+      sessionId = "s1",
+      mode = "form",
+      message = "Required",
+      requestedSchema = {
+        type = "object",
+        properties = { answer = { type = "string", title = "Answer" } },
+        required = { "answer" },
+      },
+    }
+    local form = open_form(sidebar, request)
+
+    form:submit_step()
+
+    assert.equals(1, form.focus)
+    assert.is_not_nil(form.error)
+    assert.is_false(form._closed)
+  end)
+
+  it("confirms before submitting the last question", function()
+    local sidebar = new_sidebar()
+    local action
+    local form = open_form(sidebar, schema_request, function(value) action = value end)
+    local opened = {}
+    table.insert(
+      stubs,
+      stub(Confirm, "new").invokes(function(_, message, callback, opts)
+        local confirm = { message = message, callback = callback, opts = opts, open = function() end }
+        table.insert(opened, confirm)
+        return confirm
+      end)
+    )
+
+    for _ = 1, 5 do
+      form:submit_step()
+    end
+    assert.equals("text", form.fields[form.focus].name)
+
+    form:submit_step()
+
+    assert.equals(1, #opened)
+    assert.equals("Submit all answers?", opened[1].message)
+    assert.is_true(opened[1].opts.skip_reject_prompt)
+    assert.is_nil(action)
+
+    opened[1].callback("yes")
+
+    assert.equals("accept", action.action)
+    assert.equals("hello", action.content.text)
+    assert.is_nil(ElicitationForm.forms[sidebar])
+  end)
+
+  it("returns to the last question when the confirm is declined", function()
+    local sidebar = new_sidebar()
+    local form = open_form(sidebar, schema_request)
+    local opened = {}
+    table.insert(
+      stubs,
+      stub(Confirm, "new").invokes(function(_, message, callback)
+        local confirm = { callback = callback, open = function() end }
+        table.insert(opened, confirm)
+        return confirm
+      end)
+    )
+
+    for _ = 1, 6 do
+      form:submit_step()
+    end
+
+    assert.equals(1, #opened)
+    opened[1].callback("no")
+
+    assert.equals("text", form.fields[form.focus].name)
+    assert.is_not_nil(ElicitationForm.forms[sidebar])
+  end)
+
+  it("opens the real confirm popup and submits on y", function()
+    local sidebar = new_sidebar()
+    local action
+    local form = open_form(sidebar, schema_request, function(value) action = value end)
+
+    for _ = 1, 6 do
+      form:submit_step()
+    end
+
+    assert.equals("AvanteConfirm", vim.bo[vim.api.nvim_win_get_buf(vim.api.nvim_get_current_win())].filetype)
+    vim.api.nvim_feedkeys("y", "x", false)
+
+    assert.is_true(vim.wait(500, function() return action ~= nil end, 10))
+    assert.equals("accept", action.action)
+    assert.equals("hello", action.content.text)
+    assert.is_nil(ElicitationForm.forms[sidebar])
+  end)
+
+  it("edits text inline without opening a floating input", function()
+    local sidebar = new_sidebar()
+    local form = open_form(sidebar, schema_request)
+    for _ = 1, 5 do
+      form:submit_step()
+    end
+    assert.equals("text", form.fields[form.focus].kind)
+
+    form:edit()
+
+    assert.equals(form.popup.winid, vim.api.nvim_get_current_win())
+    assert.is_true(vim.bo[form.popup.bufnr].modifiable)
+    assert.is_false(vim.bo[form.popup.bufnr].readonly)
+    vim.cmd("noautocmd stopinsert")
+    vim.api.nvim_buf_set_lines(
+      form.popup.bufnr,
+      form.line_map[form.focus].input - 1,
+      form.line_map[form.focus].input,
+      false,
+      { "   typed" }
+    )
+    form:sync_text()
+
+    assert.equals("typed", form.fields[form.focus].text)
+  end)
+
+  it("highlights the focused option and the legend keys", function()
+    local sidebar = new_sidebar()
+    local form = open_form(sidebar, schema_request)
+    local lines = vim.api.nvim_buf_get_lines(form.popup.bufnr, 0, -1, false)
+    assert.is_true(vim.tbl_contains(lines, "Bool *"))
+    assert.is_true(vim.tbl_contains(lines, "   ● Yes"))
+
+    local groups = {}
+    for _, mark in ipairs(vim.api.nvim_buf_get_extmarks(form.popup.bufnr, form._ns_id, 0, -1, { details = true })) do
+      table.insert(groups, mark[4].hl_group)
+    end
+
+    assert.is_true(vim.tbl_contains(groups, "AvanteButtonPrimaryHover"))
+    assert.is_true(vim.tbl_contains(groups, "AvanteInlineHint"))
+    assert.is_true(vim.tbl_contains(groups, "AvanteCommentFg"))
   end)
 end)
