@@ -579,13 +579,12 @@ function PopupView:show()
   local container_winid = form.sidebar.containers.result and form.sidebar.containers.result.winid
     or vim.api.nvim_get_current_win()
   local container_height = vim.api.nvim_win_get_height(container_winid)
-  local container_width = vim.api.nvim_win_get_width(container_winid)
 
   self.popup = Popup({
     relative = { type = "win", winid = container_winid },
     position = {
       row = math.max(0, container_height - height),
-      col = math.max(0, math.floor((container_width - width) / 2)),
+      col = 2,
     },
     size = { height = height, width = width },
     enter = true,
