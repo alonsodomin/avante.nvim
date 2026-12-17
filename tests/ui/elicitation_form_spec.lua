@@ -24,6 +24,12 @@ describe("ElicitationForm", function()
       _history_cache_invalidated = false,
       update_content = function() end,
     }
+    function sidebar:is_sidebar_winid(winid_)
+      for _, container in pairs(self.containers) do
+        if container and container.winid == winid_ then return true end
+      end
+      return false
+    end
     table.insert(sidebars, sidebar)
     return sidebar
   end
@@ -310,6 +316,18 @@ describe("ElicitationForm", function()
     vim.api.nvim_exec_autocmds("WinResized", {})
 
     assert.equals(36, vim.api.nvim_win_get_width(form.view.popup.winid))
+  end)
+
+  it("returns focus to the form when re-entering the sidebar", function()
+    local sidebar = new_sidebar()
+    local form = open_form(sidebar, schema_request)
+    assert.equals(form.view.popup.winid, vim.api.nvim_get_current_win())
+
+    vim.api.nvim_set_current_win(sidebar.containers.result.winid)
+
+    assert.is_true(vim.wait(500, function()
+      return vim.api.nvim_get_current_win() == form.view.popup.winid
+    end, 10))
   end)
 
   it("shows one question at a time and navigates with Tab", function()

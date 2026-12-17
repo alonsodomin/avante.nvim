@@ -634,6 +634,15 @@ function PopupView:show()
       self:refresh_geometry()
     end,
   })
+  vim.api.nvim_create_autocmd("WinEnter", {
+    group = self._augroup,
+    callback = function()
+      if form._closed or self._closing then return end
+      local current_winid = vim.api.nvim_get_current_win()
+      if current_winid == self.popup.winid then return end
+      if form.sidebar:is_sidebar_winid(current_winid) then self:focus() end
+    end,
+  })
   vim.api.nvim_create_autocmd("TextChangedI", {
     group = self._augroup,
     buffer = self.popup.bufnr,
