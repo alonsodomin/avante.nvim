@@ -50,6 +50,7 @@ Form.__index = Form
 ---@field _ns_id integer|nil
 ---@field _augroup integer|nil
 ---@field _closing boolean
+---@field _geom { width: integer, height: integer, row: integer }|nil
 local PopupView = {}
 PopupView.__index = PopupView
 
@@ -563,7 +564,10 @@ end
 ---@param form avante.ui.ElicitationForm
 ---@return avante.ui.ElicitationPopupView
 function PopupView:new(form)
-  return setmetatable({ form = form, popup = nil, _ns_id = nil, _augroup = nil, _closing = false }, PopupView)
+  return setmetatable(
+    { form = form, popup = nil, _ns_id = nil, _augroup = nil, _closing = false, _geom = nil },
+    PopupView
+  )
 end
 
 function PopupView:bufnr() return self.popup and self.popup.bufnr or nil end
@@ -575,10 +579,12 @@ function PopupView:show()
   self._ns_id = vim.api.nvim_create_namespace("avante_elicitation_" .. tostring(form))
   local lines = vim.tbl_map(tostring, form:build_lines())
   local height = #lines
-  local width = 60
   local container_winid = form.sidebar.containers.result and form.sidebar.containers.result.winid
     or vim.api.nvim_get_current_win()
+  local container_width = vim.api.nvim_win_get_width(container_winid)
   local container_height = vim.api.nvim_win_get_height(container_winid)
+  local width = math.max(2, container_width - 4)
+  self._geom = { width = width, height = height, row = math.max(0, container_height - height) }
 
   self.popup = Popup({
     relative = { type = "win", winid = container_winid },
@@ -619,6 +625,15 @@ function PopupView:show()
       end
     end,
   })
+  vim.api.nvim_create_autocmd("WinResized", {
+    group = self._augroup,
+    callback = function()
+      if form._closed or self._closing then return end
+      local resized = vim.v.event.windows
+      if resized and #resized > 0 and not vim.tbl_contains(resized, container_winid) then return end
+      self:refresh_geometry()
+    end,
+  })
   vim.api.nvim_create_autocmd("TextChangedI", {
     group = self._augroup,
     buffer = self.popup.bufnr,
@@ -635,6 +650,30 @@ function PopupView:show()
   })
 
   self:bind()
+  self:render()
+end
+
+function PopupView:refresh_geometry()
+  if not self.popup then return end
+  local form = self.form
+  local container_winid = form.sidebar.containers.result and form.sidebar.containers.result.winid
+  if not container_winid or not vim.api.nvim_win_is_valid(container_winid) then return end
+
+  local geom = {
+    width = math.max(2, vim.api.nvim_win_get_width(container_winid) - 4),
+    height = #form._lines,
+    row = math.max(0, vim.api.nvim_win_get_height(container_winid) - #form._lines),
+  }
+  if self._geom and self._geom.width == geom.width and self._geom.height == geom.height and self._geom.row == geom.row then
+    return
+  end
+  self._geom = geom
+
+  self.popup:update_layout({
+    relative = { type = "win", winid = container_winid },
+    position = { row = geom.row, col = 2 },
+    size = { height = geom.height, width = geom.width },
+  })
   self:render()
 end
 

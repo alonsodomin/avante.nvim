@@ -299,6 +299,19 @@ describe("ElicitationForm", function()
     assert.is_nil(ElicitationForm.forms[sidebar])
   end)
 
+  it("matches the sidebar width and follows resizes", function()
+    local sidebar = new_sidebar()
+    local form = open_form(sidebar, schema_request)
+
+    assert.equals(56, vim.api.nvim_win_get_width(form.view.popup.winid))
+
+    -- Headless Nvim does not deliver the deferred WinResized event.
+    vim.api.nvim_win_set_width(sidebar.containers.result.winid, 40)
+    vim.api.nvim_exec_autocmds("WinResized", {})
+
+    assert.equals(36, vim.api.nvim_win_get_width(form.view.popup.winid))
+  end)
+
   it("shows one question at a time and navigates with Tab", function()
     local sidebar = new_sidebar()
     local form = open_form(sidebar, schema_request)
