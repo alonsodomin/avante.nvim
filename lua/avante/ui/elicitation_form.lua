@@ -3,7 +3,6 @@ local NuiText = require("nui.text")
 local Highlights = require("avante.highlights")
 local Utils = require("avante.utils")
 local Line = require("avante.ui.line")
-local Confirm = require("avante.ui.confirm")
 local Config = require("avante.config")
 
 ---@class avante.ui.ElicitationOption
@@ -247,6 +246,32 @@ local function field_error(field)
   return nil
 end
 
+---@param field avante.ui.ElicitationField
+---@return string
+local function field_answer(field)
+  if field.kind == "select" then
+    local opt = field.options[field.selected]
+    if not opt then return "" end
+    if opt.free_form then return field.custom_text or "" end
+    return opt.title or opt.value
+  end
+  if field.kind == "multiselect" then
+    local picks = {}
+    for _, opt in ipairs(field.options) do
+      if field.selected[opt.value] then
+        if opt.free_form then
+          if field.custom_text ~= "" then table.insert(picks, field.custom_text) end
+        else
+          table.insert(picks, opt.title or opt.value)
+        end
+      end
+    end
+    return table.concat(picks, ", ")
+  end
+  if field.kind == "text" then return field.text end
+  return ""
+end
+
 local M = {}
 
 ---@type table<avante.Sidebar, avante.ui.ElicitationForm>
@@ -312,12 +337,25 @@ function Form:free_form_line(field)
   })
 end
 
+function Form:is_review() return #self.fields > 0 and self.focus > #self.fields end
+
 function Form:legend_line()
+  if self:is_review() then
+    return Line:new({
+      { "  " },
+      { "<CR>", Highlights.INLINE_HINT },
+      { " submit   " },
+      { "<Left>/<Right>/h/l", Highlights.INLINE_HINT },
+      { " back   " },
+      { "<Esc>", Highlights.INLINE_HINT },
+      { " first question" },
+    })
+  end
   local is_last = #self.fields > 0 and self.focus >= #self.fields
   return Line:new({
     { "  " },
     { "<CR>", Highlights.INLINE_HINT },
-    { is_last and " submit?   " or " next   " },
+    { is_last and " review   " or " next   " },
     { "<Left>/<Right>/h/l", Highlights.INLINE_HINT },
     { " switch   " },
     { "<Up>/<Down>", Highlights.INLINE_HINT },
@@ -385,20 +423,36 @@ function Form:build_lines()
       end
     end
     push_blank()
+  elseif self:is_review() then
+    self.line_map[self.focus] = { title = line, options = {} }
+    push(Line:new({ { "Review your answers", Highlights.REVERSED_SUBTITLE } }))
+    for _, item in ipairs(self.fields) do
+      push(Line:new({ { "   • " .. (item.schema.title or item.name), Highlights.REVERSED_SUBTITLE } }))
+      local answer = field_answer(item)
+      push(Line:new({
+        {
+          "     " .. (answer ~= "" and answer or "(not answered)"),
+          answer ~= "" and Highlights.THIRD_TITLE or Highlights.SUGGESTION,
+        },
+      }))
+    end
+    push_blank()
   end
 
   push(Line:new({ { self.error or "", self.error and Highlights.AVANTE_TASK_FAILED or nil } }))
   if #self.fields > 0 then
-    push(Line:new({ { string.format("  Question %d/%d", self.focus, #self.fields), Highlights.AVANTE_COMMENT_FG } }))
+    local counter = self:is_review() and "Review" or string.format("Question %d/%d", self.focus, #self.fields)
+    push(Line:new({ { "  " .. counter, Highlights.AVANTE_COMMENT_FG } }))
   end
   push(self:legend_line())
-  push(self:legend_keys_line())
+  if not self:is_review() then push(self:legend_keys_line()) end
   return lines
 end
 
 function Form:move(delta)
   local field = self.fields[self.focus]
-  if not field or field.kind == "text" then
+  if not field then return end
+  if field.kind == "text" then
     self:next_field(delta)
     return
   end
@@ -410,7 +464,14 @@ end
 function Form:next_field(delta)
   if #self.fields == 0 then return end
   self.error = nil
-  self.focus = (self.focus - 1 + delta) % #self.fields + 1
+  local last = #self.fields
+  if self:is_review() then
+    self.focus = delta < 0 and last or 1
+  elseif delta > 0 and self.focus == last then
+    self.focus = last + 1
+  else
+    self.focus = (self.focus - 1 + delta) % last + 1
+  end
   self.cursor = 1
   self:render()
 end
@@ -446,20 +507,12 @@ function Form:submit_step()
     self.focus = self.focus + 1
     self.cursor = 1
     self:render()
+  elseif #self.fields > 0 and self.focus == #self.fields then
+    self.focus = #self.fields + 1
+    self:render()
   else
-    self:confirm_submit()
+    self:accept()
   end
-end
-
-function Form:confirm_submit()
-  local form = self
-  Confirm:new("Submit all answers?", function(type)
-    if type == "no" then
-      form:back_to_first()
-    else
-      form:accept()
-    end
-  end, { container_winid = self.view:winid(), focus = true, skip_reject_prompt = true }):open()
 end
 
 function Form:back_to_first()
@@ -705,7 +758,13 @@ function PopupView:bind()
   local bufnr = self.popup.bufnr
   local function map(mode, key, fn) vim.keymap.set(mode, key, fn, { buffer = bufnr, nowait = true, silent = true }) end
   for _, key in ipairs(Config.mappings.cancel.normal) do
-    map("n", key, function() form:cancel() end)
+    map("n", key, function()
+      if key == "<Esc>" and form:is_review() then
+        form:back_to_first()
+      else
+        form:cancel()
+      end
+    end)
   end
   map("n", "<Left>", function() form:next_field(-1) end)
   map("n", "h", function() form:next_field(-1) end)
@@ -767,12 +826,13 @@ function PopupView:move_cursor()
   local form = self.form
   local winid = self.popup and self.popup.winid
   if not winid then return end
-  local field = form.fields[form.focus]
-  if not field then return end
   local map = form.line_map[form.focus]
   if not map then return end
+  local field = form.fields[form.focus]
   local target
-  if field.kind == "text" then
+  if not field then
+    target = map.title
+  elseif field.kind == "text" then
     target = map.input
   elseif field.custom_index and form.cursor == field.custom_index and map.input then
     target = map.input

@@ -1,11 +1,8 @@
 local Config = require("avante.config")
 local ElicitationForm = require("avante.ui.elicitation_form")
-local Confirm = require("avante.ui.confirm")
-local stub = require("luassert.stub")
 
 describe("ElicitationForm", function()
   local sidebars
-  local stubs
   local original_mappings, original_windows
 
   local function new_sidebar()
@@ -31,6 +28,7 @@ describe("ElicitationForm", function()
       return false
     end
     table.insert(sidebars, sidebar)
+    ---@cast sidebar avante.Sidebar
     return sidebar
   end
 
@@ -39,28 +37,24 @@ describe("ElicitationForm", function()
     return ElicitationForm.forms[sidebar]
   end
 
+  ---@param form avante.ui.ElicitationForm
+  ---@param name string
+  ---@return avante.ui.ElicitationField
   local function field(form, name)
     for _, item in ipairs(form.fields) do
       if item.name == name then return item end
     end
-    return nil
+    error("missing field: " .. name)
   end
 
   before_each(function()
     sidebars = {}
-    stubs = {}
     original_mappings, original_windows = Config.mappings, Config.windows
-    Config.mappings = {
-      cancel = { normal = { "<Esc>" } },
-      confirm = { focus_window = "<C-w>f", code = "c", resp = "r", input = "i" },
-    }
+    Config.mappings = { cancel = { normal = { "<Esc>" } } }
     Config.windows = { ask = { border = { " ", " ", " ", " ", " ", " ", " ", " " } } }
   end)
 
   after_each(function()
-    for _, replacement in ipairs(stubs) do
-      replacement:revert()
-    end
     ElicitationForm.cancel_all()
     ElicitationForm.forms, ElicitationForm.queue = {}, {}
     for _, sidebar in ipairs(sidebars) do
@@ -185,6 +179,22 @@ describe("ElicitationForm", function()
       },
     }, action)
     assert.is_nil(ElicitationForm.forms[sidebar])
+  end)
+
+  it("accepts an empty form immediately", function()
+    local sidebar = new_sidebar()
+    local action
+    local request = {
+      sessionId = "s1",
+      mode = "form",
+      message = "Empty",
+      requestedSchema = { type = "object", properties = {} },
+    }
+    local form = open_form(sidebar, request, function(value) action = value end)
+
+    form:submit_step()
+
+    assert.same({ action = "accept", content = {} }, action)
   end)
 
   it("omits unanswered optional fields", function()
@@ -369,78 +379,87 @@ describe("ElicitationForm", function()
     assert.is_false(form._closed)
   end)
 
-  it("confirms before submitting the last question", function()
+  it("shows a review step listing every question and answer", function()
+    local sidebar = new_sidebar()
+    local form = open_form(sidebar, schema_request)
+    for _ = 1, 6 do
+      form:submit_step()
+    end
+
+    assert.equals(7, form.focus)
+    local lines = vim.api.nvim_buf_get_lines(form.view.popup.bufnr, 0, -1, false)
+    assert.is_true(vim.tbl_contains(lines, "Review your answers"))
+    assert.is_true(vim.tbl_contains(lines, "   • Bool"))
+    assert.is_true(vim.tbl_contains(lines, "     Yes"))
+    assert.is_true(vim.tbl_contains(lines, "   • Multi"))
+    assert.is_true(vim.tbl_contains(lines, "     X"))
+    assert.is_true(vim.tbl_contains(lines, "   • Single"))
+    assert.is_true(vim.tbl_contains(lines, "     B"))
+    assert.is_true(vim.tbl_contains(lines, "   • Text"))
+    assert.is_true(vim.tbl_contains(lines, "     hello"))
+    assert.is_true(vim.tbl_contains(lines, "  Review"))
+  end)
+
+  it("submits from the review step with CR", function()
     local sidebar = new_sidebar()
     local action
     local form = open_form(sidebar, schema_request, function(value) action = value end)
-    local opened = {}
-    table.insert(
-      stubs,
-      stub(Confirm, "new").invokes(function(_, message, callback, opts)
-        local confirm = { message = message, callback = callback, opts = opts, open = function() end }
-        table.insert(opened, confirm)
-        return confirm
-      end)
-    )
-
-    for _ = 1, 5 do
+    for _ = 1, 6 do
       form:submit_step()
     end
-    assert.equals("text", form.fields[form.focus].name)
 
     form:submit_step()
-
-    assert.equals(1, #opened)
-    assert.equals("Submit all answers?", opened[1].message)
-    assert.is_true(opened[1].opts.skip_reject_prompt)
-    assert.is_nil(action)
-
-    opened[1].callback("yes")
 
     assert.equals("accept", action.action)
     assert.equals("hello", action.content.text)
     assert.is_nil(ElicitationForm.forms[sidebar])
   end)
 
-  it("returns to the first question when the confirm is declined", function()
+  it("moves between the review step and the questions", function()
     local sidebar = new_sidebar()
     local form = open_form(sidebar, schema_request)
-    local opened = {}
-    table.insert(
-      stubs,
-      stub(Confirm, "new").invokes(function(_, message, callback)
-        local confirm = { callback = callback, open = function() end }
-        table.insert(opened, confirm)
-        return confirm
-      end)
-    )
-
     for _ = 1, 6 do
       form:submit_step()
     end
+    assert.equals(7, form.focus)
 
-    assert.equals(1, #opened)
-    opened[1].callback("no")
+    form:next_field(-1)
+    assert.equals(6, form.focus)
+    assert.equals("text", form.fields[form.focus].name)
 
+    form:next_field(1)
+    assert.equals(7, form.focus)
+
+    form:next_field(1)
+    assert.equals(1, form.focus)
     assert.equals("bool", form.fields[form.focus].name)
+  end)
+
+  it("returns to the first question from the review step with Esc", function()
+    local sidebar = new_sidebar()
+    local form = open_form(sidebar, schema_request)
+    for _ = 1, 6 do
+      form:submit_step()
+    end
+    assert.equals(7, form.focus)
+
+    vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, true, true), "x", false)
+
+    assert.equals(1, form.focus)
+    assert.equals("bool", form.fields[form.focus].name)
+    assert.is_nil(form.error)
     assert.is_not_nil(ElicitationForm.forms[sidebar])
   end)
 
-  it("opens the real confirm popup and submits on y", function()
+  it("cancels from a question step with Esc", function()
     local sidebar = new_sidebar()
     local action
-    local form = open_form(sidebar, schema_request, function(value) action = value end)
+    open_form(sidebar, schema_request, function(value) action = value end)
 
-    for _ = 1, 6 do
-      form:submit_step()
-    end
-
-    assert.equals("AvanteConfirm", vim.bo[vim.api.nvim_win_get_buf(vim.api.nvim_get_current_win())].filetype)
-    vim.api.nvim_feedkeys("y", "x", false)
+    vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes("<Esc>", true, true, true), "x", false)
 
     assert.is_true(vim.wait(500, function() return action ~= nil end, 10))
-    assert.equals("accept", action.action)
-    assert.equals("hello", action.content.text)
+    assert.same({ action = "cancel" }, action)
     assert.is_nil(ElicitationForm.forms[sidebar])
   end)
 
@@ -494,9 +513,7 @@ describe("ElicitationForm", function()
     local form = open_form(sidebar, free_form_request)
 
     assert.equals(3, #form.fields)
-    assert.is_nil(field(form, "single_custom"))
-    assert.is_nil(field(form, "multi_other"))
-    assert.is_nil(field(form, "bool_custom"))
+    assert.same({ "bool", "multi", "single" }, vim.tbl_map(function(item) return item.name end, form.fields))
     assert.equals("single_custom", field(form, "single").custom_key)
     assert.equals(3, field(form, "single").custom_index)
     assert.same({ "a", "b", "other" }, vim.tbl_map(function(opt) return opt.value end, field(form, "single").options))
