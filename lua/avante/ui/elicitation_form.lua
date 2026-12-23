@@ -5,6 +5,10 @@ local Utils = require("avante.utils")
 local Line = require("avante.ui.line")
 local Config = require("avante.config")
 
+-- Nui popup border: 1-char border plus {0, 1} padding on each side.
+local POPUP_BORDER_WIDTH = 4
+local POPUP_BORDER_HEIGHT = 2
+
 ---@class avante.ui.ElicitationOption
 ---@field title string
 ---@field description? string
@@ -52,6 +56,20 @@ Form.__index = Form
 ---@field _geom { width: integer, height: integer, row: integer }|nil
 local PopupView = {}
 PopupView.__index = PopupView
+
+---Anchor the form to the input window, falling back to the result window.
+---@param form avante.ui.ElicitationForm
+---@return integer winid
+---@return boolean anchored_to_input
+local function resolve_container(form)
+  for _, name in ipairs({ "input", "result" }) do
+    local container = form.sidebar.containers[name]
+    if container and container.winid and vim.api.nvim_win_is_valid(container.winid) then
+      return container.winid, name == "input"
+    end
+  end
+  return vim.api.nvim_get_current_win(), false
+end
 
 ---@param def { oneOf?: avante.acp.ElicitationEnumOption[], anyOf?: avante.acp.ElicitationEnumOption[], enum?: string[] }
 ---@return avante.ui.ElicitationOption[]
@@ -630,22 +648,17 @@ function PopupView:winid() return self.popup and self.popup.winid or nil end
 function PopupView:show()
   local form = self.form
   self._ns_id = vim.api.nvim_create_namespace("avante_elicitation_" .. tostring(form))
-  local lines = vim.tbl_map(tostring, form:build_lines())
-  local height = #lines
-  local container_winid = form.sidebar.containers.result and form.sidebar.containers.result.winid
-    or vim.api.nvim_get_current_win()
-  local container_width = vim.api.nvim_win_get_width(container_winid)
-  local container_height = vim.api.nvim_win_get_height(container_winid)
-  local width = math.max(2, container_width - 4)
-  self._geom = { width = width, height = height, row = math.max(0, container_height - height) }
+  form._lines = form:build_lines()
+  local container_winid, anchored_to_input = resolve_container(form)
+  self._container_winid = container_winid
+  self._anchored_to_input = anchored_to_input
+  local geom = self:_compute_geom()
+  self._geom = geom
 
   self.popup = Popup({
     relative = { type = "win", winid = container_winid },
-    position = {
-      row = math.max(0, container_height - height),
-      col = 2,
-    },
-    size = { height = height, width = width },
+    position = { row = geom.row, col = geom.col },
+    size = { height = geom.height, width = geom.width },
     enter = true,
     focusable = true,
     border = {
@@ -713,30 +726,64 @@ function PopupView:show()
 
   self:bind()
   self:render()
+
+  if anchored_to_input and form.sidebar.set_input_locked then form.sidebar:set_input_locked(true) end
+end
+
+---Compute the popup geometry from its anchor window.
+---@return table|nil
+function PopupView:_compute_geom()
+  local form = self.form
+  local winid = self._container_winid
+  if not winid or not vim.api.nvim_win_is_valid(winid) then return nil end
+  local width = math.max(2, vim.api.nvim_win_get_width(winid) - POPUP_BORDER_WIDTH)
+  local natural_height = #form._lines
+  local height = natural_height
+  local row = 1
+  if not self._anchored_to_input then
+    row = math.max(0, vim.api.nvim_win_get_height(winid) - natural_height)
+  elseif form.sidebar.get_layout and form.sidebar:get_layout() ~= "vertical" then
+    height = math.max(1, math.min(natural_height, vim.api.nvim_win_get_height(winid) - POPUP_BORDER_HEIGHT))
+  end
+  return { width = width, height = height, row = row, col = 2 }
+end
+
+---@param geom table
+function PopupView:_apply_geom(geom)
+  self._geom = geom
+  if not self.popup then return end
+  self.popup:update_layout({
+    relative = { type = "win", winid = self._container_winid },
+    position = { row = geom.row, col = geom.col },
+    size = { height = geom.height, width = geom.width },
+  })
+end
+
+function PopupView:_sync_geometry()
+  local geom = self:_compute_geom()
+  if not geom then return end
+  local changed = not self._geom
+    or self._geom.width ~= geom.width
+    or self._geom.height ~= geom.height
+    or self._geom.row ~= geom.row
+    or self._geom.col ~= geom.col
+  if changed then self:_apply_geom(geom) end
+
+  local form = self.form
+  if
+    self._anchored_to_input
+    and form.sidebar.set_input_height
+    and (not form.sidebar.get_layout or form.sidebar:get_layout() == "vertical")
+  then
+    form.sidebar:set_input_height(geom.height + POPUP_BORDER_HEIGHT)
+    -- Growing the input moves it; put the popup back on top of it.
+    self:_apply_geom(geom)
+  end
 end
 
 function PopupView:refresh_geometry()
   if not self.popup then return end
-  local form = self.form
-  local container_winid = form.sidebar.containers.result and form.sidebar.containers.result.winid
-  if not container_winid or not vim.api.nvim_win_is_valid(container_winid) then return end
-
-  local geom = {
-    width = math.max(2, vim.api.nvim_win_get_width(container_winid) - 4),
-    height = #form._lines,
-    row = math.max(0, vim.api.nvim_win_get_height(container_winid) - #form._lines),
-  }
-  if self._geom and self._geom.width == geom.width and self._geom.height == geom.height and self._geom.row == geom.row then
-    return
-  end
-  self._geom = geom
-
-  self.popup:update_layout({
-    relative = { type = "win", winid = container_winid },
-    position = { row = geom.row, col = 2 },
-    size = { height = geom.height, width = geom.width },
-  })
-  self:render()
+  self:_sync_geometry()
 end
 
 function PopupView:render()
@@ -751,6 +798,7 @@ function PopupView:render()
     line:set_highlights(self._ns_id, self.popup.bufnr, row - 1)
   end
   self:move_cursor()
+  self:_sync_geometry()
 end
 
 function PopupView:bind()
@@ -849,6 +897,7 @@ function PopupView:focus()
 end
 
 function PopupView:close()
+  local form = self.form
   if self.popup then
     self._closing = true
     pcall(function() self.popup:unmount() end)
@@ -858,6 +907,12 @@ function PopupView:close()
     pcall(vim.api.nvim_del_augroup_by_id, self._augroup)
     self._augroup = nil
   end
+  if self._anchored_to_input then
+    if form.sidebar.set_input_height then form.sidebar:set_input_height(nil) end
+    if form.sidebar.set_input_locked then form.sidebar:set_input_locked(false) end
+  end
+  self._anchored_to_input = false
+  self._container_winid = nil
 end
 
 return M

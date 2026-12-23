@@ -9,14 +9,26 @@ describe("ElicitationForm", function()
     local bufnr = vim.api.nvim_create_buf(false, true)
     local winid = vim.api.nvim_open_win(bufnr, false, {
       relative = "editor",
-      row = 1,
+      row = 0,
       col = 1,
       width = 60,
       height = 12,
       style = "minimal",
     })
+    local input_bufnr = vim.api.nvim_create_buf(false, true)
+    local input_winid = vim.api.nvim_open_win(input_bufnr, false, {
+      relative = "editor",
+      row = 0,
+      col = 1,
+      width = 60,
+      height = 8,
+      style = "minimal",
+    })
     local sidebar = {
-      containers = { result = { winid = winid, bufnr = bufnr } },
+      containers = {
+        result = { winid = winid, bufnr = bufnr },
+        input = { winid = input_winid, bufnr = input_bufnr },
+      },
       scroll = false,
       _history_cache_invalidated = false,
       update_content = function() end,
@@ -27,6 +39,12 @@ describe("ElicitationForm", function()
       end
       return false
     end
+    function sidebar:get_layout() return "vertical" end
+    function sidebar:set_input_height(height)
+      self.input_height = height
+      if vim.api.nvim_win_is_valid(input_winid) then vim.api.nvim_win_set_height(input_winid, height or 8) end
+    end
+    function sidebar:set_input_locked(locked) self.input_locked = locked end
     table.insert(sidebars, sidebar)
     ---@cast sidebar avante.Sidebar
     return sidebar
@@ -58,9 +76,11 @@ describe("ElicitationForm", function()
     ElicitationForm.cancel_all()
     ElicitationForm.forms, ElicitationForm.queue = {}, {}
     for _, sidebar in ipairs(sidebars) do
-      local result = sidebar.containers.result
-      if result.winid and vim.api.nvim_win_is_valid(result.winid) then
-        pcall(vim.api.nvim_win_close, result.winid, true)
+      for _, name in ipairs({ "result", "input" }) do
+        local container = sidebar.containers[name]
+        if container and container.winid and vim.api.nvim_win_is_valid(container.winid) then
+          pcall(vim.api.nvim_win_close, container.winid, true)
+        end
       end
     end
     Config.mappings, Config.windows = original_mappings, original_windows
@@ -315,17 +335,51 @@ describe("ElicitationForm", function()
     assert.is_nil(ElicitationForm.forms[sidebar])
   end)
 
-  it("matches the sidebar width and follows resizes", function()
+  it("anchors to the input width and follows resizes", function()
     local sidebar = new_sidebar()
     local form = open_form(sidebar, schema_request)
 
+    assert.equals(sidebar.containers.input.winid, form.view._container_winid)
     assert.equals(56, vim.api.nvim_win_get_width(form.view.popup.winid))
 
     -- Headless Nvim does not deliver the deferred WinResized event.
-    vim.api.nvim_win_set_width(sidebar.containers.result.winid, 40)
+    vim.api.nvim_win_set_width(sidebar.containers.input.winid, 40)
     vim.api.nvim_exec_autocmds("WinResized", {})
 
     assert.equals(36, vim.api.nvim_win_get_width(form.view.popup.winid))
+  end)
+
+  it("resizes the input to the form height and restores it on close", function()
+    local sidebar = new_sidebar()
+    local form = open_form(sidebar, schema_request)
+
+    assert.is_true(sidebar.input_locked)
+    assert.equals(
+      vim.api.nvim_win_get_height(form.view.popup.winid) + 2,
+      vim.api.nvim_win_get_height(sidebar.containers.input.winid)
+    )
+
+    for _ = 1, 6 do form:submit_step() end
+    assert.equals(
+      vim.api.nvim_win_get_height(form.view.popup.winid) + 2,
+      vim.api.nvim_win_get_height(sidebar.containers.input.winid)
+    )
+
+    form:decline()
+    assert.equals(8, vim.api.nvim_win_get_height(sidebar.containers.input.winid))
+    assert.is_false(sidebar.input_locked)
+  end)
+
+  it("clamps to the input height in the horizontal layout without resizing it", function()
+    local sidebar = new_sidebar()
+    sidebar.get_layout = function() return "horizontal" end
+    local form = open_form(sidebar, schema_request)
+    for _ = 1, 6 do form:submit_step() end
+
+    assert.equals(6, vim.api.nvim_win_get_height(form.view.popup.winid))
+    assert.equals(8, vim.api.nvim_win_get_height(sidebar.containers.input.winid))
+    assert.is_nil(sidebar.input_height)
+    assert.is_true(sidebar.input_locked)
   end)
 
   it("returns focus to the form when re-entering the sidebar", function()

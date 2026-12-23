@@ -248,6 +248,8 @@ function Sidebar:new(id)
     state_extmark_id = nil,
     scroll = true,
     input_hint_window = nil,
+    input_height = nil,
+    input_locked = false,
     old_result_lines = {},
     token_count = nil,
     -- Cache-related fields
@@ -1276,6 +1278,7 @@ end
 ---@param ask? boolean
 function Sidebar:render_input(ask)
   if ask == nil then ask = true end
+  if self.input_locked then return end
   if not Utils.is_valid_container(self.containers.input) then return end
 
   local header_text = string.format(
@@ -3281,6 +3284,7 @@ function Sidebar:get_generate_prompts_options(request, cb)
 end
 
 function Sidebar:submit_input()
+  if self.input_locked then return end
   if not vim.g.avante_login then
     Utils.warn("Sending message to fast!, API key is not yet set", { title = "Avante" })
     return
@@ -3734,7 +3738,7 @@ function Sidebar:create_input_container()
 
   local function get_size()
     if self:get_layout() == "vertical" then return {
-      height = Config.windows.input.height,
+      height = self:get_input_height(),
     } end
 
     local selected_code_container_height = self:get_selected_code_container_height()
@@ -3838,6 +3842,11 @@ function Sidebar:get_todos_container_height()
   return 3
 end
 
+function Sidebar:get_input_height()
+  if self:get_layout() ~= "vertical" then return Config.windows.input.height end
+  return self.input_height or Config.windows.input.height
+end
+
 function Sidebar:get_result_container_height()
   local todos_container_height = self:get_todos_container_height()
   local selected_code_container_height = self:get_selected_code_container_height()
@@ -3851,7 +3860,7 @@ function Sidebar:get_result_container_height()
       - selected_files_container_height
       - selected_code_container_height
       - todos_container_height
-      - Config.windows.input.height
+      - self:get_input_height()
   )
 end
 
@@ -3869,6 +3878,46 @@ function Sidebar:adjust_result_container_layout()
 
   api.nvim_win_set_config(self.containers.result.winid, { width = math.max(1, width) })
   api.nvim_win_set_config(self.containers.result.winid, { height = math.max(1, height) })
+end
+
+function Sidebar:adjust_input_container_layout()
+  if self:get_layout() ~= "vertical" then return end
+  if not Utils.is_valid_container(self.containers.input, true) then return end
+  api.nvim_win_set_config(self.containers.input.winid, { height = math.max(1, self:get_input_height()) })
+end
+
+--- Resize the input while an elicitation form is open. No-op outside the vertical layout.
+---@param height integer|nil
+function Sidebar:set_input_height(height)
+  if self.input_height == height then return end
+  self.input_height = height
+  if self:get_layout() ~= "vertical" then return end
+  if not Utils.is_valid_container(self.containers.result, true) then return end
+  -- Shrink the result first so the split stack has room to grow the input.
+  self:adjust_result_container_layout()
+  self:adjust_input_container_layout()
+end
+
+--- Lock the prompt input while a modal form is open.
+---@param locked boolean
+function Sidebar:set_input_locked(locked)
+  if not Utils.is_valid_container(self.containers.input, true) then return end
+  if locked == self.input_locked then return end
+  self.input_locked = locked
+  local bufnr = self.containers.input.bufnr
+  if locked then
+    self._input_prev_readonly = api.nvim_get_option_value("readonly", { buf = bufnr })
+    self._input_prev_modifiable = api.nvim_get_option_value("modifiable", { buf = bufnr })
+    api.nvim_set_option_value("readonly", true, { buf = bufnr })
+    api.nvim_set_option_value("modifiable", false, { buf = bufnr })
+    api.nvim_set_option_value("winbar", "", { win = self.containers.input.winid })
+  else
+    api.nvim_set_option_value("readonly", self._input_prev_readonly or false, { buf = bufnr })
+    api.nvim_set_option_value("modifiable", self._input_prev_modifiable or true, { buf = bufnr })
+    self._input_prev_readonly = nil
+    self._input_prev_modifiable = nil
+    self:render_input()
+  end
 end
 
 ---@param opts AskOptions
@@ -4224,6 +4273,7 @@ function Sidebar:adjust_layout()
   self:adjust_todos_container_layout()
   self:adjust_selected_code_container_layout()
   self:adjust_selected_files_container_layout()
+  self:adjust_input_container_layout()
 end
 
 return Sidebar
