@@ -562,6 +562,39 @@ describe("ElicitationForm", function()
     assert.is_true(vim.tbl_contains(groups, "AvanteCommentFg"))
   end)
 
+  it("shows the question description right before the choices", function()
+    local sidebar = new_sidebar()
+    local request = {
+      sessionId = "s1",
+      mode = "form",
+      message = "Pick",
+      requestedSchema = {
+        type = "object",
+        properties = {
+          single = {
+            type = "string",
+            title = "Single",
+            description = "Choose one option",
+            oneOf = { { const = "a", title = "A" }, { const = "b", title = "B" } },
+          },
+        },
+        required = { "single" },
+      },
+    }
+    local form = open_form(sidebar, request)
+    local lines = vim.api.nvim_buf_get_lines(form.view.popup.bufnr, 0, -1, false)
+
+    local description_line, option_line
+    for index, text in ipairs(lines) do
+      if text == "   Choose one option" then description_line = index end
+      if text == "   ● A" then option_line = index end
+    end
+
+    assert.is_not_nil(description_line)
+    assert.is_not_nil(option_line)
+    assert.is_true(description_line < option_line)
+  end)
+
   it("folds free-form companions into their question", function()
     local sidebar = new_sidebar()
     local form = open_form(sidebar, free_form_request)

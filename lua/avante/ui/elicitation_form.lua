@@ -418,6 +418,9 @@ function Form:build_lines()
     push(Line:new({
       { (field.schema.title or field.name) .. (field.required and " *" or ""), Highlights.REVERSED_SUBTITLE },
     }))
+    if field.schema.description and field.schema.description ~= "" then
+      push(Line:new({ { "   " .. field.schema.description, Highlights.SUGGESTION } }))
+    end
     if field.kind == "text" then
       self.line_map[self.focus].input = line
       push(self:text_line(field))
